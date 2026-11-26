@@ -6,8 +6,8 @@ top-left rule, visibility buffer + deferred shading, reverse-Z, sRGB/ACES output
 presenters, tests (fill rule, clipping, determinism), benchmark, CI.
 
 ## Milestone 2 — performance
-- [ ] Block-linear (8×8-swizzled) tile-local depth/visibility so the raster block is one 64-trip
-      loop the loop vectorizer handles at full width (currently partial SLP vectorization)
+- [x] Block-linear (8×8-swizzled) tile-local depth/visibility so the raster block is one 64-trip
+      loop the loop vectorizer handles at full width (raster CPU −40%)
 - [ ] Hierarchical Z per 8×8 block (reject occluded blocks before per-pixel work)
 - [ ] Shade in SoA packets of 8 pixels (group by triangle id) so shading auto-vectorizes
 - [ ] Coarse per-tile front-to-back sort or a depth pre-pass for heavy overdraw scenes

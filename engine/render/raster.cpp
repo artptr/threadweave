@@ -196,46 +196,41 @@ struct BlockEdges {
     i32 e[3], a[3], b[3];
 };
 
-// One 8x8 block. kEdgeTest=false is the trivially-accepted fast path (block fully inside).
-// Fixed trip counts, 32-bit lanes and branch-free selects so compilers auto-vectorize it.
+// One 8x8 block, stored as 64 consecutive elements (block-linear tile layout). One flat loop with
+// a fixed trip count, 32-bit lanes and branch-free selects: compilers auto-vectorize it at full
+// width. kEdgeTest=false is the trivially-accepted fast path (block fully inside the triangle).
 template <bool kEdgeTest>
 TW_FORCEINLINE void raster_block(const TriSetup& t, u32 id, i32 bx, i32 by, const BlockEdges& be,
-                                 float* depth, u32* visibility, u32 stride) {
-    const float z_block = t.z[0] + t.z[1] * (float(bx) + 0.5f - t.ox) + t.z[2] * (float(by) + 0.5f - t.oy);
+                                 float* TW_RESTRICT d, u32* TW_RESTRICT vis) {
     // Copy everything into locals: stores through `vis` (u32) may legally alias i32 fields of `be`,
     // which would force reloads every iteration and block vectorization.
+    const float z_block = t.z[0] + t.z[1] * (float(bx) + 0.5f - t.ox) + t.z[2] * (float(by) + 0.5f - t.oy);
     const float dzdx = t.z[1], dzdy = t.z[2];
     const i32 a0 = be.a[0], a1 = be.a[1], a2 = be.a[2];
     const i32 b0 = be.b[0], b1 = be.b[1], b2 = be.b[2];
     const i32 c0 = be.e[0], c1 = be.e[1], c2 = be.e[2];
-    for (u32 r = 0; r < kBlockSize; ++r) {
-        float* TW_RESTRICT d = depth + usize(by + i32(r)) * stride + usize(bx);
-        u32* TW_RESTRICT vis = visibility + usize(by + i32(r)) * stride + usize(bx);
-        const float z_row = z_block + dzdy * float(r);
-        const i32 e0 = c0 + b0 * i32(r);
-        const i32 e1 = c1 + b1 * i32(r);
-        const i32 e2 = c2 + b2 * i32(r);
-        for (u32 i = 0; i < kBlockSize; ++i) {
-            // Unconditional loads first: `pass ? id : vis[i]` would otherwise become a branch
-            // around a conditional load, which defeats vectorization.
-            const float z = z_row + dzdx * float(i);
-            const float old_z = d[i];
-            const u32 old_id = vis[i];
-            bool pass = z > old_z;
-            if constexpr (kEdgeTest) {
-                const i32 inside = (e0 + a0 * i32(i)) | (e1 + a1 * i32(i)) | (e2 + a2 * i32(i));
-                pass = pass & (inside >= 0);
-            }
-            d[i] = pass ? z : old_z;
-            vis[i] = pass ? id : old_id;
+    for (u32 i = 0; i < kBlockPixels; ++i) {
+        const i32 x = i32(i % kBlockSize);
+        const i32 y = i32(i / kBlockSize);
+        const float z = z_block + dzdx * float(x) + dzdy * float(y);
+        // Unconditional loads first: `pass ? id : vis[i]` would otherwise become a branch around a
+        // conditional load, which defeats vectorization.
+        const float old_z = d[i];
+        const u32 old_id = vis[i];
+        bool pass = z > old_z;
+        if constexpr (kEdgeTest) {
+            const i32 inside = (c0 + a0 * x + b0 * y) | (c1 + a1 * x + b1 * y) | (c2 + a2 * x + b2 * y);
+            pass = pass & (inside >= 0);
         }
+        d[i] = pass ? z : old_z;
+        vis[i] = pass ? id : old_id;
     }
 }
 
 } // namespace
 
-void raster_triangle_in_tile(const TriSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float* depth,
-                             u32* visibility, u32 stride) {
+void raster_triangle_in_tile(const TriSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float* tile_depth,
+                             u32* tile_visibility) {
     constexpr i32 kBlock = i32(kBlockSize);
     constexpr i32 kSpan = kBlock - 1;
     const i32 x_begin = std::max(t.min_x, tile_x0) & ~(kBlock - 1);
@@ -260,10 +255,11 @@ void raster_triangle_in_tile(const TriSetup& t, u32 id, i32 tile_x0, i32 tile_y0
                 } // else: edge passes everywhere in the block; zero coefficients always pass
             }
             if (reject) continue;
+            const usize block = tile_local_index(u32(bx - tile_x0), u32(by - tile_y0));
             if (accept)
-                raster_block<false>(t, id, bx, by, be, depth, visibility, stride);
+                raster_block<false>(t, id, bx, by, be, tile_depth + block, tile_visibility + block);
             else
-                raster_block<true>(t, id, bx, by, be, depth, visibility, stride);
+                raster_block<true>(t, id, bx, by, be, tile_depth + block, tile_visibility + block);
         }
     }
 }

@@ -59,14 +59,14 @@ int main(int argc, char** argv) {
     Framebuffer fb(width, height);
     std::printf("threadweave bench: %ux%u, %u frames (+%u warmup), hw threads %u\n", width, height, frames, warmup,
                 hw);
-    std::printf("%8s %10s %10s %10s %10s %10s %9s\n", "threads", "frame ms", "xform", "setup", "raster", "fps",
-                "speedup");
+    std::printf("%8s %9s %8s %8s %13s %9s %9s %8s %8s\n", "threads", "frame ms", "xform", "setup", "raster+shade",
+                "rast cpu", "shade cpu", "fps", "speedup");
 
     double baseline = 0.0;
     for (unsigned t : threads) {
         JobSystem jobs(t);
         Pipeline pipeline(jobs);
-        double total = 0, xf = 0, su = 0, ra = 0;
+        double total = 0, xf = 0, su = 0, ra = 0, rc = 0, sc = 0;
         for (u32 f = 0; f < warmup + frames; ++f) {
             scene.update(f / 60.0);
             Stopwatch sw;
@@ -78,11 +78,13 @@ int main(int argc, char** argv) {
             xf += s.transform_ms;
             su += s.setup_ms;
             ra += s.raster_ms;
+            rc += s.raster_cpu_ms;
+            sc += s.shade_cpu_ms;
         }
         const double avg = total / frames;
         if (baseline == 0.0) baseline = avg;
-        std::printf("%8u %10.2f %10.2f %10.2f %10.2f %10.1f %8.2fx\n", jobs.thread_count(), avg, xf / frames,
-                    su / frames, ra / frames, 1000.0 / avg, baseline / avg);
+        std::printf("%8u %9.2f %8.2f %8.2f %13.2f %9.2f %9.2f %8.1f %7.2fx\n", jobs.thread_count(), avg, xf / frames,
+                    su / frames, ra / frames, rc / frames, sc / frames, 1000.0 / avg, baseline / avg);
     }
     return 0;
 }

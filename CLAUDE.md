@@ -63,4 +63,7 @@ There is no human in the loop to look at a window. After any rendering change:
   and branch-free selects (`x = c ? a : b`) in inner loops.
 - Conventions that are easy to get wrong: right-handed world, CCW front faces, column-major `Mat4`
   with column vectors, reverse-Z depth (1 = near, test GREATER, clear to 0), screen y down,
-  4-bit sub-pixel snapping, top-left fill rule.
+  4-bit sub-pixel snapping, top-left fill rule. Depth/visibility planes are tiled block-linear
+  (`Framebuffer::tiled_index`); only colour uses `y * stride + x`.
+- `tw_bench` reports wall time per stage plus summed CPU time for raster vs shade; quote both
+  when recording performance changes.

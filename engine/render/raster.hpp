@@ -54,10 +54,11 @@ int clip_and_setup(const ClipVertex tri[3], const Viewport& vp, bool cull_backfa
 // [px0, px0 + extent) x [py0, py0 + extent).
 bool triangle_may_cover(const TriSetup& t, i32 px0, i32 py0, i32 extent);
 
-// Rasterizes one triangle into the visibility buffer for the tile at (tile_x0, tile_y0):
-// depth test GREATER (reverse-Z), writes depth and `id` for every covered pixel that passes.
-// Processes whole 8x8 blocks; requires buffers padded to whole tiles (see Framebuffer).
-void raster_triangle_in_tile(const TriSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float* depth,
-                             u32* visibility, u32 stride);
+// Rasterizes one triangle into the tile whose top-left pixel is (tile_x0, tile_y0): depth test
+// GREATER (reverse-Z), writes depth and `id` for every covered pixel that passes.
+// `tile_depth` / `tile_visibility` point at that tile's kTilePixels elements in block-linear
+// layout (see tile_local_index / Framebuffer::tile_depth). Processes whole 8x8 blocks.
+void raster_triangle_in_tile(const TriSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float* tile_depth,
+                             u32* tile_visibility);
 
 } // namespace tw

@@ -64,8 +64,8 @@ Vec3 sky_color(const ShadeFrame& f, Vec3 dir, Vec3 key_dir) {
 
 } // namespace
 
-void shade_tile(const ShadeFrame& f, const TriSetup* const* chunk_setups, const u32* visibility, u32* color,
-                u32 stride, i32 tile_x0, i32 tile_y0) {
+void shade_tile(const ShadeFrame& f, const TriSetup* const* chunk_setups, const u32* tile_visibility,
+                u32* color, u32 stride, i32 tile_x0, i32 tile_y0) {
     const u8* lut = srgb_lut().data();
     const Lighting& L = f.lighting;
     const Vec3 key_dir = normalize(L.key_dir);
@@ -76,11 +76,10 @@ void shade_tile(const ShadeFrame& f, const TriSetup* const* chunk_setups, const 
     const float inv_w = 2.0f / float(f.width), inv_h = 2.0f / float(f.height);
 
     for (i32 py = tile_y0; py < y_end; ++py) {
-        const u32* vis_row = visibility + usize(py) * stride;
         u32* out_row = color + usize(py) * stride;
         const float ndc_y = 1.0f - (float(py) + 0.5f) * inv_h;
         for (i32 px = tile_x0; px < x_end; ++px) {
-            const u32 id = vis_row[px];
+            const u32 id = tile_visibility[tile_local_index(u32(px - tile_x0), u32(py - tile_y0))];
             if (id == kNoTriangle) {
                 const float ndc_x = (float(px) + 0.5f) * inv_w - 1.0f;
                 const Vec3 dir = normalize(f.cam_forward + f.cam_right * (ndc_x * f.tan_half_fovy * f.aspect) +

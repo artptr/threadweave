@@ -171,29 +171,37 @@ void Pipeline::raster_and_shade(Framebuffer& fb, const ShadeFrame& shade) {
     const u32 tiles_x = fb.tiles_x();
     const u32 tiles = fb.tile_count();
     const u32 stride = fb.stride();
-    float* depth = fb.depth();
-    u32* vis = fb.visibility();
     u32* color = fb.color();
+    tile_cpu_ms_.resize(usize(tiles) * 2);
+    double* tile_cpu_ms = tile_cpu_ms_.data();
 
     jobs_.parallel_for(tiles, 1, [&](u32, u32 tile, u32) {
         const i32 x0 = i32(tile % tiles_x * kTileSize);
         const i32 y0 = i32(tile / tiles_x * kTileSize);
+        float* depth = fb.tile_depth(tile); // block-linear, kTilePixels contiguous
+        u32* vis = fb.tile_visibility(tile);
+        Stopwatch sw;
 
-        for (u32 r = 0; r < kTileSize; ++r) {
-            const usize row = usize(y0 + i32(r)) * stride + usize(x0);
-            std::fill_n(depth + row, kTileSize, 0.0f);
-            std::fill_n(vis + row, kTileSize, kNoTriangle);
-        }
+        std::fill_n(depth, kTilePixels, 0.0f);
+        std::fill_n(vis, kTilePixels, kNoTriangle);
 
         for (u32 c = 0; c < chunks_; ++c) {
             const std::vector<u32>& bin = bins_[usize(c) * tiles + tile];
             const TriSetup* setups = chunk_ptrs_[c];
             for (const u32 local : bin)
-                raster_triangle_in_tile(setups[local], make_tri_id(c, local), x0, y0, depth, vis, stride);
+                raster_triangle_in_tile(setups[local], make_tri_id(c, local), x0, y0, depth, vis);
         }
+        tile_cpu_ms[usize(tile) * 2] = sw.elapsed_ms();
+        sw.reset();
 
         shade_tile(shade, chunk_ptrs_.data(), vis, color, stride, x0, y0);
+        tile_cpu_ms[usize(tile) * 2 + 1] = sw.elapsed_ms();
     });
+
+    for (u32 t = 0; t < tiles; ++t) {
+        stats_.raster_cpu_ms += tile_cpu_ms[usize(t) * 2];
+        stats_.shade_cpu_ms += tile_cpu_ms[usize(t) * 2 + 1];
+    }
 }
 
 } // namespace tw

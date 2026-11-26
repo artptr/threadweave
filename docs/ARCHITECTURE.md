@@ -36,8 +36,9 @@
    - Clear tile, then walk bins **in chunk order** — this is submission order, which makes the result
      independent of thread count.
    - `raster_triangle_in_tile` walks 8×8 blocks: reject blocks outside any edge, take a test-free fast
-     path for blocks fully inside, otherwise test per pixel. Inner loops have fixed trip counts and
-     branch-free selects. Depth test is reverse-Z GREATER.
+     path for blocks fully inside, otherwise test per pixel. Each block is 64 consecutive elements
+     (block-linear layout), so the kernel is one flat 64-trip loop in 32-bit lanes with branch-free
+     selects, which auto-vectorizes at full width. Depth test is reverse-Z GREATER.
    - Visibility buffer: raster writes only depth + a triangle id (`chunk << 22 | local`). Overdraw
      therefore costs a depth compare and two stores, never shading.
    - `shade_tile` resolves each visible pixel once: perspective-correct attributes from the plane
@@ -55,6 +56,10 @@ and the caller blocks until all workers have left the batch. It is deliberately 
 
 - Framebuffer planes are 64-byte aligned and padded to whole tiles, so block loops never need
   edge-of-screen branches.
+- Colour is linear (row `stride`) for presentation. Depth and visibility are **tiled block-linear**:
+  tiles of 64×64 stored contiguously, 8×8 blocks contiguous inside a tile, pixels row-major inside a
+  block. Use `Framebuffer::tiled_index` / `depth_at` / `visibility_at` to address them; never assume
+  `y * stride + x` for those planes.
 - Per-frame buffers (`AlignedArray`, cleared `std::vector`s) keep their capacity: no allocation in
   steady state.
 

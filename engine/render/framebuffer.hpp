@@ -7,15 +7,29 @@ namespace tw {
 
 inline constexpr u32 kTileSize = 64;  // screen tile owned by one job; 64x64 depth+id = 32 KiB
 inline constexpr u32 kBlockSize = 8;  // raster block for hierarchical reject/accept
+inline constexpr u32 kTilePixels = kTileSize * kTileSize;
+inline constexpr u32 kBlockPixels = kBlockSize * kBlockSize;
+inline constexpr u32 kBlocksPerTileRow = kTileSize / kBlockSize;
 inline constexpr u32 kNoTriangle = 0xFFFFFFFFu;
 
-// Render target. All planes share one row stride and are padded up to whole tiles, so the
-// rasterizer can always process full 8x8 blocks without edge-of-screen branches. Pixels in the
-// padding are scratch and never presented.
+// Offset of pixel (lx, ly) inside one block-linear tile (0 <= lx, ly < kTileSize):
+// 8x8 blocks stored contiguously in row-major block order, pixels row-major inside a block.
+// An 8x8 raster block is therefore 64 consecutive elements: one flat, vectorizable loop.
+constexpr u32 tile_local_index(u32 lx, u32 ly) {
+    return ((ly / kBlockSize) * kBlocksPerTileRow + lx / kBlockSize) * kBlockPixels + (ly % kBlockSize) * kBlockSize +
+           lx % kBlockSize;
+}
+
+// Render target, padded up to whole tiles so the rasterizer always processes full 8x8 blocks
+// without edge-of-screen branches. Pixels in the padding are scratch and never presented.
 //
-// color:      packed 0x00RRGGBB (matches SDL_PIXELFORMAT_XRGB8888 on little-endian)
-// depth:      reverse-Z (1 = near plane, 0 = infinity), test is GREATER
-// visibility: id of the triangle covering the pixel (visibility buffer), kNoTriangle if none
+// color:      linear rows (`stride` pixels per row), packed 0x00RRGGBB
+//             (matches SDL_PIXELFORMAT_XRGB8888 on little-endian)
+// depth:      tiled block-linear (see tile_local_index); reverse-Z (1 = near, 0 = infinity),
+//             depth test is GREATER
+// visibility: tiled block-linear; id of the triangle covering the pixel, kNoTriangle if none
+//
+// Tiles are stored contiguously in row-major tile order, kTilePixels elements each.
 class Framebuffer {
 public:
     Framebuffer() = default;
@@ -25,18 +39,27 @@ public:
 
     u32 width() const { return width_; }
     u32 height() const { return height_; }
-    u32 stride() const { return stride_; }           // pixels per row, multiple of kTileSize
+    u32 stride() const { return stride_; }           // colour pixels per row, multiple of kTileSize
     u32 padded_height() const { return padded_h_; }  // multiple of kTileSize
     u32 tiles_x() const { return stride_ / kTileSize; }
     u32 tiles_y() const { return padded_h_ / kTileSize; }
     u32 tile_count() const { return tiles_x() * tiles_y(); }
 
+    // Index of pixel (x, y) in the tiled depth / visibility planes.
+    usize tiled_index(u32 x, u32 y) const {
+        const usize tile = usize(y / kTileSize) * tiles_x() + x / kTileSize;
+        return tile * kTilePixels + tile_local_index(x % kTileSize, y % kTileSize);
+    }
+
     u32* color() { return color_.data(); }
     const u32* color() const { return color_.data(); }
-    float* depth() { return depth_.data(); }
-    const float* depth() const { return depth_.data(); }
-    u32* visibility() { return visibility_.data(); }
-    const u32* visibility() const { return visibility_.data(); }
+
+    float* tile_depth(u32 tile) { return depth_.data() + usize(tile) * kTilePixels; }
+    u32* tile_visibility(u32 tile) { return visibility_.data() + usize(tile) * kTilePixels; }
+    const u32* tile_visibility(u32 tile) const { return visibility_.data() + usize(tile) * kTilePixels; }
+
+    float depth_at(u32 x, u32 y) const { return depth_[tiled_index(x, y)]; }
+    u32 visibility_at(u32 x, u32 y) const { return visibility_[tiled_index(x, y)]; }
 
 private:
     u32 width_ = 0, height_ = 0, stride_ = 0, padded_h_ = 0;

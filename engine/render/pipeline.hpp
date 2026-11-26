@@ -29,7 +29,9 @@ struct Camera {
 };
 
 struct FrameStats {
-    double transform_ms = 0, setup_ms = 0, raster_ms = 0, total_ms = 0;
+    double transform_ms = 0, setup_ms = 0, raster_ms = 0, total_ms = 0; // wall clock
+    // CPU time summed over all tile jobs (all threads); splits raster_ms into its two halves.
+    double raster_cpu_ms = 0, shade_cpu_ms = 0;
     u32 triangles_in = 0;    // submitted
     u32 triangles_setup = 0; // survived culling/clipping (after fan split)
     u32 setup_chunks = 0;
@@ -74,6 +76,7 @@ private:
     std::vector<std::vector<TriSetup>> chunk_setups_; // [chunk] -> setups
     std::vector<const TriSetup*> chunk_ptrs_;         // [chunk] -> chunk_setups_[chunk].data()
     std::vector<std::vector<u32>> bins_;              // [chunk * tiles + tile] -> local setup indices
+    AlignedArray<double> tile_cpu_ms_;                // [tile * 2 + {0: raster, 1: shade}]
 };
 
 } // namespace tw

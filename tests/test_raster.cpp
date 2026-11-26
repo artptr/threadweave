@@ -28,13 +28,13 @@ std::vector<int> coverage(const std::vector<std::array<ClipVertex, 3>>& tris) {
     const Viewport vp = Viewport::make(kSize, kSize);
     std::vector<int> count(kSize * kSize, 0);
     for (const auto& tri : tris) {
-        std::fill_n(fb.depth(), fb.stride() * fb.padded_height(), 0.0f);
-        std::fill_n(fb.visibility(), fb.stride() * fb.padded_height(), kNoTriangle);
+        std::fill_n(fb.tile_depth(0), kTilePixels, 0.0f);
+        std::fill_n(fb.tile_visibility(0), kTilePixels, kNoTriangle);
         TriSetup out[kMaxClippedTriangles];
         const int n = clip_and_setup(tri.data(), vp, false, 0, out);
-        for (int i = 0; i < n; ++i) raster_triangle_in_tile(out[i], 1, 0, 0, fb.depth(), fb.visibility(), fb.stride());
+        for (int i = 0; i < n; ++i) raster_triangle_in_tile(out[i], 1, 0, 0, fb.tile_depth(0), fb.tile_visibility(0));
         for (u32 y = 0; y < kSize; ++y)
-            for (u32 x = 0; x < kSize; ++x) count[y * kSize + x] += fb.visibility()[y * fb.stride() + x] != kNoTriangle;
+            for (u32 x = 0; x < kSize; ++x) count[y * kSize + x] += fb.visibility_at(x, y) != kNoTriangle;
     }
     return count;
 }
@@ -123,4 +123,23 @@ TW_TEST(clip_near_plane_and_guard_band) {
         TW_EXPECT(out[i].min_x >= 0 && out[i].max_x < i32(kSize));
         TW_EXPECT(out[i].min_y >= 0 && out[i].max_y < i32(kSize));
     }
+}
+
+TW_TEST(tiled_index_is_a_bijection) {
+    // Every pixel of the padded area maps to a distinct slot inside the plane; 8x8 blocks are
+    // contiguous runs of 64.
+    Framebuffer fb(130, 70);
+    const usize n = usize(fb.tile_count()) * kTilePixels;
+    std::vector<int> seen(n, 0);
+    bool in_range = true;
+    for (u32 y = 0; y < fb.padded_height(); ++y)
+        for (u32 x = 0; x < fb.stride(); ++x) {
+            const usize i = fb.tiled_index(x, y);
+            if (i >= n) { in_range = false; continue; }
+            ++seen[i];
+        }
+    TW_EXPECT(in_range);
+    TW_EXPECT(std::all_of(seen.begin(), seen.end(), [](int c) { return c == 1; }));
+    TW_EXPECT(fb.tiled_index(72, 8) + 63 == fb.tiled_index(79, 15));
+    TW_EXPECT(fb.tiled_index(64, 0) == kTilePixels);
 }

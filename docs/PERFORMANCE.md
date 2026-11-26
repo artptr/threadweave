@@ -46,3 +46,22 @@ depth/id are loaded unconditionally before the select. NEON instructions in `ras
 The SLP vectorizer still only partly vectorizes the unrolled 8-wide row (first lane scalar, tail
 2-wide). Next step: block-linear tile layout so the block becomes one 64-iteration loop (see ROADMAP).
 Shading dominates raster+shade now.
+
+### 2026-11-27 — block-linear tiles: raster block is one 64-trip loop
+
+Depth and visibility planes are now stored per tile in block-linear order (each 8×8 block is 64
+consecutive elements), so `raster_block` is one flat loop. Clang's loop vectorizer now takes it at
+full width (`vectorized loop (vectorization width: 4)` on NEON). NEON instructions in `raster.cpp`:
+74 → 190. Output unchanged: the last-frame hash of the 120-frame headless run is identical before and after.
+
+`tw_bench` now also reports CPU time summed over tile jobs, split into raster (including the tile
+clear) and shade. Before = one run, after = mean of two runs:
+
+| threads | frame ms (before → after) | raster+shade wall | rast cpu      | shade cpu |
+|--------:|--------------------------:|------------------:|--------------:|----------:|
+| 1       | 35.36 → 33.03             | 29.48 → 27.17     | 6.90 → 4.10   | ~23       |
+| 4       | 9.45 → 8.74               | 7.69 → 7.02       | 7.24 → 4.20   | ~23.5     |
+| 8       | 5.18 → 4.83 (207 fps)     | 4.02 → 3.68       | 7.54 → 4.33   | ~24       |
+
+Raster CPU time −40%. Shading is now ~85% of the raster+shade stage and is the next target
+(SoA packets, cheaper sky, avoiding per-pixel `exp`/`normalize` where possible).

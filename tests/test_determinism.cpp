@@ -40,7 +40,7 @@ TW_TEST(demo_frame_is_not_trivial) {
     for (u32 y = 0; y < fb.height(); ++y)
         for (u32 x = 0; x < fb.width(); ++x) {
             colors.insert(fb.color()[y * fb.stride() + x]);
-            covered += fb.visibility()[y * fb.stride() + x] != kNoTriangle;
+            covered += fb.visibility_at(x, y) != kNoTriangle;
         }
     TW_EXPECT(colors.size() > 500);
     TW_EXPECT(covered > fb.width() * fb.height() / 4);
