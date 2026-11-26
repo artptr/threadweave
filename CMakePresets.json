@@ -1,0 +1,78 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 24, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": { "CMAKE_EXPORT_COMPILE_COMMANDS": "ON" }
+    },
+    {
+      "name": "debug",
+      "inherits": "base",
+      "displayName": "Debug",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "release",
+      "inherits": "base",
+      "displayName": "Release (portable, LTO)",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "relwithdebinfo",
+      "inherits": "base",
+      "displayName": "Release with debug info (profiling)",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" }
+    },
+    {
+      "name": "native",
+      "inherits": "base",
+      "displayName": "Release tuned for this CPU (local benchmarks only)",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "TW_NATIVE_ARCH": "ON" }
+    },
+    {
+      "name": "headless",
+      "inherits": "base",
+      "displayName": "Release without SDL3 (CI / servers)",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "TW_WITH_SDL3": "OFF" }
+    },
+    {
+      "name": "asan",
+      "inherits": "base",
+      "displayName": "AddressSanitizer",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "TW_SANITIZE": "address", "TW_WITH_SDL3": "OFF" }
+    },
+    {
+      "name": "tsan",
+      "inherits": "base",
+      "displayName": "ThreadSanitizer",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "TW_SANITIZE": "thread", "TW_WITH_SDL3": "OFF" }
+    },
+    {
+      "name": "vecreport",
+      "inherits": "base",
+      "displayName": "Release + auto-vectorization remarks",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "TW_VEC_REPORT": "ON", "TW_WITH_SDL3": "OFF", "TW_LTO": "OFF" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "debug", "configurePreset": "debug" },
+    { "name": "release", "configurePreset": "release" },
+    { "name": "relwithdebinfo", "configurePreset": "relwithdebinfo" },
+    { "name": "native", "configurePreset": "native" },
+    { "name": "headless", "configurePreset": "headless" },
+    { "name": "asan", "configurePreset": "asan" },
+    { "name": "tsan", "configurePreset": "tsan" },
+    { "name": "vecreport", "configurePreset": "vecreport" }
+  ],
+  "testPresets": [
+    { "name": "debug", "configurePreset": "debug", "output": { "outputOnFailure": true } },
+    { "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true } },
+    { "name": "headless", "configurePreset": "headless", "output": { "outputOnFailure": true } },
+    { "name": "asan", "configurePreset": "asan", "output": { "outputOnFailure": true } },
+    { "name": "tsan", "configurePreset": "tsan", "output": { "outputOnFailure": true } }
+  ]
+}

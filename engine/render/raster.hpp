@@ -1,0 +1,63 @@
+#pragma once
+
+#include "core/types.hpp"
+
+namespace tw {
+
+// Interpolated per-vertex attributes: world-space normal (3) + world-space position (3).
+inline constexpr int kAttrCount = 6;
+
+// Sub-pixel precision of snapped vertex positions (1/16 px). Edge functions are exact integers.
+inline constexpr int kSubpixelBits = 4;
+inline constexpr i32 kSubpixel = 1 << kSubpixelBits;
+
+// Clipping 3 vertices against 5 planes yields at most 8 vertices -> 6 fan triangles.
+inline constexpr int kMaxClippedTriangles = 6;
+
+struct ClipVertex {
+    float x, y, z, w;
+    float attr[kAttrCount];
+};
+
+struct Viewport {
+    u32 width = 0, height = 0;
+    // Guard band half-extent in NDC units. Triangles inside it skip clipping entirely; it bounds
+    // snapped coordinates so 64-bit edge functions can never overflow.
+    float guard_x = 1.0f, guard_y = 1.0f;
+
+    static Viewport make(u32 width, u32 height);
+};
+
+// Everything the rasterizer and the deferred shading pass need for one screen-space triangle.
+// Edge functions are expressed per pixel: E(px, py) = a*px + b*py + c evaluated at the pixel
+// centre, with the top-left fill rule folded into c (pixel covered iff all E >= 0).
+// Float planes are evaluated relative to (ox, oy): v = p[0] + p[1]*(x - ox) + p[2]*(y - oy)
+// at pixel centres x = px + 0.5, y = py + 0.5.
+struct TriSetup {
+    i64 a[3], b[3], c[3];
+    i32 min_x, min_y, max_x, max_y; // inclusive pixel bbox, clamped to the viewport
+    float ox, oy;
+    float z[3];                     // NDC depth (reverse-Z), linear in screen space
+    float inv_w[3];                 // 1/w, for perspective-correct attributes
+    float attr[kAttrCount][3];      // attr/w
+    u32 material;
+};
+
+// Clips a clip-space triangle against the near plane and the guard band, then emits screen-space
+// setups (fan-triangulated) into `out`. Returns how many were written (0..kMaxClippedTriangles).
+// Back faces (clockwise in NDC) are dropped when cull_backfaces is set; otherwise they are
+// re-wound so they rasterize like front faces.
+int clip_and_setup(const ClipVertex tri[3], const Viewport& vp, bool cull_backfaces, u32 material,
+                   TriSetup* out);
+
+// Conservative test: false only if the triangle cannot cover any pixel centre in the square
+// [px0, px0 + extent) x [py0, py0 + extent).
+bool triangle_may_cover(const TriSetup& t, i32 px0, i32 py0, i32 extent);
+
+// Rasterizes one triangle into the visibility buffer for the tile at (tile_x0, tile_y0):
+// depth test GREATER (reverse-Z), writes depth and `id` for every covered pixel that passes.
+// Processes whole 8x8 blocks; requires buffers padded to whole tiles (see Framebuffer).
+void raster_triangle_in_tile(const TriSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float* depth,
+                             u32* visibility, u32 stride);
+
+} // namespace tw

@@ -1,0 +1,17 @@
+# The engine core. Zero third-party dependencies: only the C++20 standard library and threads.
+add_library(threadweave STATIC
+    jobs/job_system.cpp
+    render/framebuffer.cpp
+    render/mesh.cpp
+    render/raster.cpp
+    render/shading.cpp
+    render/pipeline.cpp
+    render/image_io.cpp
+    demo/demo_scene.cpp
+)
+add_library(tw::engine ALIAS threadweave)
+
+target_include_directories(threadweave PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(threadweave
+    PUBLIC  Threads::Threads tw::optimize
+    PRIVATE tw::warnings)

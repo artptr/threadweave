@@ -1,0 +1,88 @@
+// Fixed-scene benchmark: renders the demo on a fixed timeline for each requested thread count
+// and reports per-stage averages plus scaling vs. the first entry.
+//
+//   tw_bench [--threads 1,2,4,8] [--frames 200] [--warmup 20] [--size 1280x720]
+
+#include "core/timer.hpp"
+#include "demo/demo_scene.hpp"
+#include "jobs/job_system.hpp"
+#include "render/pipeline.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace tw;
+
+namespace {
+
+std::vector<unsigned> parse_list(const char* s) {
+    std::vector<unsigned> out;
+    std::string str(s);
+    usize pos = 0;
+    while (pos < str.size()) {
+        const usize comma = str.find(',', pos);
+        out.push_back(unsigned(std::strtoul(str.substr(pos, comma - pos).c_str(), nullptr, 10)));
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return out;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    std::vector<unsigned> threads;
+    for (unsigned t = 1; t < hw; t *= 2) threads.push_back(t);
+    threads.push_back(hw);
+    u32 frames = 200, warmup = 20, width = 1280, height = 720;
+
+    for (int i = 1; i < argc; i += 2) {
+        const char* a = argv[i];
+        const char* v = i + 1 < argc ? argv[i + 1] : nullptr;
+        if (!v) { std::fprintf(stderr, "missing value for %s\n", a); return 2; }
+        if (!std::strcmp(a, "--threads")) threads = parse_list(v);
+        else if (!std::strcmp(a, "--frames")) frames = u32(std::strtoul(v, nullptr, 10));
+        else if (!std::strcmp(a, "--warmup")) warmup = u32(std::strtoul(v, nullptr, 10));
+        else if (!std::strcmp(a, "--size")) {
+            if (std::sscanf(v, "%ux%u", &width, &height) != 2) return 2;
+        } else { std::fprintf(stderr, "unknown option %s\n", a); return 2; }
+    }
+    if (frames == 0 || threads.empty()) return 2;
+
+    DemoScene scene;
+    Framebuffer fb(width, height);
+    std::printf("threadweave bench: %ux%u, %u frames (+%u warmup), hw threads %u\n", width, height, frames, warmup,
+                hw);
+    std::printf("%8s %10s %10s %10s %10s %10s %9s\n", "threads", "frame ms", "xform", "setup", "raster", "fps",
+                "speedup");
+
+    double baseline = 0.0;
+    for (unsigned t : threads) {
+        JobSystem jobs(t);
+        Pipeline pipeline(jobs);
+        double total = 0, xf = 0, su = 0, ra = 0;
+        for (u32 f = 0; f < warmup + frames; ++f) {
+            scene.update(f / 60.0);
+            Stopwatch sw;
+            pipeline.render(scene.instances(), scene.camera(), scene.lighting(), fb);
+            const double ms = sw.elapsed_ms();
+            if (f < warmup) continue;
+            const FrameStats& s = pipeline.stats();
+            total += ms;
+            xf += s.transform_ms;
+            su += s.setup_ms;
+            ra += s.raster_ms;
+        }
+        const double avg = total / frames;
+        if (baseline == 0.0) baseline = avg;
+        std::printf("%8u %10.2f %10.2f %10.2f %10.2f %10.1f %8.2fx\n", jobs.thread_count(), avg, xf / frames,
+                    su / frames, ra / frames, 1000.0 / avg, baseline / avg);
+    }
+    return 0;
+}

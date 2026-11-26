@@ -1,0 +1,47 @@
+#include "demo/demo_scene.hpp"
+#include "jobs/job_system.hpp"
+#include "render/image_io.hpp"
+#include "render/pipeline.hpp"
+#include "test.hpp"
+
+#include <unordered_set>
+
+using namespace tw;
+
+namespace {
+
+u64 render_hash(unsigned threads, double t, Framebuffer& fb) {
+    JobSystem jobs(threads);
+    Pipeline pipeline(jobs);
+    DemoScene scene;
+    scene.update(t);
+    pipeline.render(scene.instances(), scene.camera(), scene.lighting(), fb);
+    // Render twice: the second frame reuses warm buffers and must not differ.
+    pipeline.render(scene.instances(), scene.camera(), scene.lighting(), fb);
+    return hash_color(fb);
+}
+
+} // namespace
+
+TW_TEST(determinism_across_thread_counts) {
+    Framebuffer a(320, 180), b(320, 180), c(320, 180);
+    const u64 h1 = render_hash(1, 1.37, a);
+    const u64 h5 = render_hash(5, 1.37, b);
+    const u64 h8 = render_hash(8, 1.37, c);
+    TW_EXPECT(h1 == h5);
+    TW_EXPECT(h1 == h8);
+}
+
+TW_TEST(demo_frame_is_not_trivial) {
+    Framebuffer fb(320, 180);
+    render_hash(4, 2.0, fb);
+    std::unordered_set<u32> colors;
+    u32 covered = 0;
+    for (u32 y = 0; y < fb.height(); ++y)
+        for (u32 x = 0; x < fb.width(); ++x) {
+            colors.insert(fb.color()[y * fb.stride() + x]);
+            covered += fb.visibility()[y * fb.stride() + x] != kNoTriangle;
+        }
+    TW_EXPECT(colors.size() > 500);
+    TW_EXPECT(covered > fb.width() * fb.height() / 4);
+}

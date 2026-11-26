@@ -1,0 +1,29 @@
+# Roadmap
+
+## Milestone 1 — pipeline end to end ✅
+Job system, SoA transform, guard-band clipping, tiled binning, exact integer rasterizer with
+top-left rule, visibility buffer + deferred shading, reverse-Z, sRGB/ACES output, SDL3 + headless
+presenters, tests (fill rule, clipping, determinism), benchmark, CI.
+
+## Milestone 2 — performance
+- [ ] Block-linear (8×8-swizzled) tile-local depth/visibility so the raster block is one 64-trip
+      loop the loop vectorizer handles at full width (currently partial SLP vectorization)
+- [ ] Hierarchical Z per 8×8 block (reject occluded blocks before per-pixel work)
+- [ ] Shade in SoA packets of 8 pixels (group by triangle id) so shading auto-vectorizes
+- [ ] Coarse per-tile front-to-back sort or a depth pre-pass for heavy overdraw scenes
+- [ ] Job system: brief spin before sleeping; overlap setup of frame N+1 with shading of frame N
+- [ ] Mesh clusters with per-cluster frustum / back-face cone culling before setup
+- [ ] Profile with `relwithdebinfo` + Instruments / perf; document hotspots in PERFORMANCE.md
+
+## Milestone 3 — visual effects
+- [ ] Shadow maps (rendered by the same tiled rasterizer into a depth-only target)
+- [ ] Anti-aliasing: 4× MSAA in the visibility buffer, or temporal AA with jittered projection
+- [ ] Screen-space ambient occlusion from the depth plane
+- [ ] Textures with mipmapping (trilinear, cache-friendly tiled/swizzled storage)
+- [ ] Bloom + filmic post chain, per-tile where possible
+- [ ] Normal mapping, simple PBR (GGX) materials
+
+## Milestone 4 — demo
+- [ ] Scene/timeline system, camera paths
+- [ ] Larger scenes (procedural terrain, instanced geometry)
+- [ ] Dynamic resolution to hold a frame-time target

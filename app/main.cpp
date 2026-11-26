@@ -1,0 +1,117 @@
+#include "core/timer.hpp"
+#include "demo/demo_scene.hpp"
+#include "jobs/job_system.hpp"
+#include "presenter.hpp"
+#include "render/image_io.hpp"
+#include "render/pipeline.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+namespace {
+
+struct Options {
+    bool headless = false;
+    unsigned threads = 0;
+    tw::u32 width = 1280, height = 720;
+    tw::u32 frames = 0; // 0 = run until closed (interactive); headless default below
+    tw::u32 save_every = 0;
+    std::string out_dir = "out";
+};
+
+void usage() {
+    std::printf(
+        "usage: threadweave [options]\n"
+        "  --headless          render without a window, write PPM frames\n"
+        "  --frames N          number of frames (headless default 120)\n"
+        "  --threads N         worker threads incl. main (default: all cores)\n"
+        "  --size WxH          render resolution (default 1280x720)\n"
+        "  --out DIR           headless output directory (default out)\n"
+        "  --save-every K      headless: also save every K-th frame\n");
+}
+
+bool parse(int argc, char** argv, Options& o) {
+    for (int i = 1; i < argc; ++i) {
+        const char* a = argv[i];
+        auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
+        const char* v = nullptr;
+        if (!std::strcmp(a, "--headless")) o.headless = true;
+        else if (!std::strcmp(a, "--frames") && (v = next())) o.frames = tw::u32(std::strtoul(v, nullptr, 10));
+        else if (!std::strcmp(a, "--threads") && (v = next())) o.threads = unsigned(std::strtoul(v, nullptr, 10));
+        else if (!std::strcmp(a, "--save-every") && (v = next())) o.save_every = tw::u32(std::strtoul(v, nullptr, 10));
+        else if (!std::strcmp(a, "--out") && (v = next())) o.out_dir = v;
+        else if (!std::strcmp(a, "--size") && (v = next())) {
+            unsigned w = 0, h = 0;
+            if (std::sscanf(v, "%ux%u", &w, &h) != 2 || w == 0 || h == 0 || w > 8192 || h > 8192) return false;
+            o.width = w;
+            o.height = h;
+        } else return false;
+    }
+    return true;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    Options opt;
+    if (!parse(argc, argv, opt)) {
+        usage();
+        return 2;
+    }
+
+#ifndef TW_HAS_SDL3
+    if (!opt.headless) {
+        std::printf("built without SDL3 (TW_WITH_SDL3=OFF): running headless\n");
+        opt.headless = true;
+    }
+#endif
+    if (opt.headless && opt.frames == 0) opt.frames = 120;
+
+    tw::JobSystem jobs(opt.threads);
+    tw::Pipeline pipeline(jobs);
+    tw::Framebuffer fb(opt.width, opt.height);
+    tw::DemoScene scene;
+
+    std::unique_ptr<tw::Presenter> presenter;
+#ifdef TW_HAS_SDL3
+    if (!opt.headless) presenter = tw::make_sdl3_presenter(opt.width, opt.height, jobs.thread_count());
+#endif
+    if (!presenter) {
+        opt.headless = true;
+        if (opt.frames == 0) opt.frames = 120;
+        presenter = tw::make_headless_presenter(opt.out_dir, opt.save_every, opt.frames);
+    }
+
+    std::printf("threadweave %ux%u, %u threads, %s\n", opt.width, opt.height, jobs.thread_count(),
+                opt.headless ? "headless" : "window");
+
+    const double start = tw::now_seconds();
+    double sum_ms = 0, sum_xform = 0, sum_setup = 0, sum_raster = 0;
+    tw::u32 frame = 0;
+    for (; opt.frames == 0 || frame < opt.frames; ++frame) {
+        if (!presenter->pump_events()) break;
+        // Headless uses a fixed 60 Hz timeline so output is reproducible.
+        const double t = opt.headless ? frame / 60.0 : tw::now_seconds() - start;
+        scene.update(t);
+        pipeline.render(scene.instances(), scene.camera(), scene.lighting(), fb);
+        const tw::FrameStats& s = pipeline.stats();
+        sum_ms += s.total_ms;
+        sum_xform += s.transform_ms;
+        sum_setup += s.setup_ms;
+        sum_raster += s.raster_ms;
+        presenter->present(fb, s, frame);
+    }
+
+    if (frame > 0) {
+        const tw::FrameStats& s = pipeline.stats();
+        std::printf("%u frames | avg %.2f ms (%.1f fps) | xform %.2f  setup %.2f  raster+shade %.2f ms\n", frame,
+                    sum_ms / frame, 1000.0 * frame / sum_ms, sum_xform / frame, sum_setup / frame,
+                    sum_raster / frame);
+        std::printf("triangles: %u submitted, %u rasterized, %u setup chunks\n", s.triangles_in, s.triangles_setup,
+                    s.setup_chunks);
+        if (opt.headless) std::printf("last frame hash: %016llx\n", static_cast<unsigned long long>(tw::hash_color(fb)));
+    }
+    return 0;
+}

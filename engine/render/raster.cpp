@@ -1,0 +1,271 @@
+#include "render/raster.hpp"
+
+#include "render/framebuffer.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <utility>
+
+namespace tw {
+
+Viewport Viewport::make(u32 width, u32 height) {
+    Viewport vp;
+    vp.width = width;
+    vp.height = height;
+    // Keep snapped coordinates within roughly +-8k pixels of the screen. With 4 sub-pixel bits
+    // that is < 2^18, so edge-function products stay far below 2^63.
+    vp.guard_x = 16384.0f / float(width);
+    vp.guard_y = 16384.0f / float(height);
+    return vp;
+}
+
+namespace {
+
+constexpr int kPlaneCount = 5;
+
+// Signed distance to clip plane `p` (>= 0 is inside).
+// 0: near (z <= w)   1,2: guard x   3,4: guard y
+TW_FORCEINLINE float plane_distance(const ClipVertex& v, int p, float gx, float gy) {
+    switch (p) {
+    case 0: return v.w - v.z;
+    case 1: return gx * v.w - v.x;
+    case 2: return gx * v.w + v.x;
+    case 3: return gy * v.w - v.y;
+    default: return gy * v.w + v.y;
+    }
+}
+
+ClipVertex lerp_vertex(const ClipVertex& a, const ClipVertex& b, float t) {
+    ClipVertex r;
+    r.x = a.x + (b.x - a.x) * t;
+    r.y = a.y + (b.y - a.y) * t;
+    r.z = a.z + (b.z - a.z) * t;
+    r.w = a.w + (b.w - a.w) * t;
+    for (int i = 0; i < kAttrCount; ++i) r.attr[i] = a.attr[i] + (b.attr[i] - a.attr[i]) * t;
+    return r;
+}
+
+// Builds the plane (value at origin, d/dx, d/dy) through three screen-space samples.
+TW_FORCEINLINE void make_plane(float out[3], float f0, float f1, float f2, float ex1, float ey1, float ex2,
+                               float ey2, float inv_det) {
+    const float d1 = f1 - f0, d2 = f2 - f0;
+    out[0] = f0;
+    out[1] = (d1 * ey2 - d2 * ey1) * inv_det;
+    out[2] = (d2 * ex1 - d1 * ex2) * inv_det;
+}
+
+bool setup_triangle(const ClipVertex* const in[3], const Viewport& vp, bool cull_backfaces, u32 material,
+                    TriSetup& t) {
+    const ClipVertex* v[3] = {in[0], in[1], in[2]};
+    float inv_w[3];
+    i32 X[3], Y[3];
+    for (int k = 0; k < 3; ++k) {
+        if (!(v[k]->w > 1e-7f)) return false;
+        inv_w[k] = 1.0f / v[k]->w;
+        const float sx = (v[k]->x * inv_w[k] * 0.5f + 0.5f) * float(vp.width);
+        const float sy = (0.5f - v[k]->y * inv_w[k] * 0.5f) * float(vp.height);
+        X[k] = static_cast<i32>(std::floor(sx * float(kSubpixel) + 0.5f));
+        Y[k] = static_cast<i32>(std::floor(sy * float(kSubpixel) + 0.5f));
+    }
+
+    // Twice the signed area in sub-pixel units, screen space (y down). Negative = CCW in NDC = front.
+    i64 area = i64(X[1] - X[0]) * (Y[2] - Y[0]) - i64(Y[1] - Y[0]) * (X[2] - X[0]);
+    if (area == 0) return false;
+    if (area < 0) {
+        std::swap(v[1], v[2]);
+        std::swap(inv_w[1], inv_w[2]);
+        std::swap(X[1], X[2]);
+        std::swap(Y[1], Y[2]);
+        area = -area;
+    } else if (cull_backfaces) {
+        return false;
+    }
+
+    // Pixel bbox: pixel p is a candidate iff its centre (p*16 + 8) lies inside [min, max].
+    const i32 min_x = (std::min({X[0], X[1], X[2]}) - kSubpixel / 2 + kSubpixel - 1) >> kSubpixelBits;
+    const i32 min_y = (std::min({Y[0], Y[1], Y[2]}) - kSubpixel / 2 + kSubpixel - 1) >> kSubpixelBits;
+    const i32 max_x = (std::max({X[0], X[1], X[2]}) - kSubpixel / 2) >> kSubpixelBits;
+    const i32 max_y = (std::max({Y[0], Y[1], Y[2]}) - kSubpixel / 2) >> kSubpixelBits;
+    t.min_x = std::max(min_x, 0);
+    t.min_y = std::max(min_y, 0);
+    t.max_x = std::min(max_x, i32(vp.width) - 1);
+    t.max_y = std::min(max_y, i32(vp.height) - 1);
+    if (t.min_x > t.max_x || t.min_y > t.max_y) return false;
+
+    // Edge k runs v[k] -> v[k+1]; E = dx*(py - ay) - dy*(px - ax), positive inside.
+    for (int k = 0; k < 3; ++k) {
+        const int n = k == 2 ? 0 : k + 1;
+        const i64 dx = X[n] - X[k], dy = Y[n] - Y[k];
+        const i64 a = -dy, b = dx;
+        i64 c = dy * X[k] - dx * Y[k];
+        // Top-left rule: pixels exactly on an edge belong to it only if it is a top or left edge.
+        const bool top_left = (dy == 0 && dx > 0) || dy < 0;
+        if (!top_left) c -= 1;
+        // Re-express in whole pixels sampled at pixel centres.
+        t.a[k] = a * kSubpixel;
+        t.b[k] = b * kSubpixel;
+        t.c[k] = c + (a + b) * (kSubpixel / 2);
+    }
+
+    const float sx0 = float(X[0]) / kSubpixel, sy0 = float(Y[0]) / kSubpixel;
+    const float ex1 = float(X[1]) / kSubpixel - sx0, ey1 = float(Y[1]) / kSubpixel - sy0;
+    const float ex2 = float(X[2]) / kSubpixel - sx0, ey2 = float(Y[2]) / kSubpixel - sy0;
+    const float inv_det = 1.0f / (ex1 * ey2 - ex2 * ey1);
+    t.ox = sx0;
+    t.oy = sy0;
+    make_plane(t.z, v[0]->z * inv_w[0], v[1]->z * inv_w[1], v[2]->z * inv_w[2], ex1, ey1, ex2, ey2, inv_det);
+    make_plane(t.inv_w, inv_w[0], inv_w[1], inv_w[2], ex1, ey1, ex2, ey2, inv_det);
+    for (int i = 0; i < kAttrCount; ++i)
+        make_plane(t.attr[i], v[0]->attr[i] * inv_w[0], v[1]->attr[i] * inv_w[1], v[2]->attr[i] * inv_w[2], ex1,
+                   ey1, ex2, ey2, inv_det);
+    t.material = material;
+    return true;
+}
+
+} // namespace
+
+int clip_and_setup(const ClipVertex tri[3], const Viewport& vp, bool cull_backfaces, u32 material,
+                   TriSetup* out) {
+    const float gx = vp.guard_x, gy = vp.guard_y;
+
+    // Trivial reject against the real view frustum (not the guard band).
+    {
+        auto all_outside = [&](auto&& f) { return f(tri[0]) && f(tri[1]) && f(tri[2]); };
+        if (all_outside([](const ClipVertex& v) { return v.z > v.w; })) return 0;
+        if (all_outside([](const ClipVertex& v) { return v.x > v.w; })) return 0;
+        if (all_outside([](const ClipVertex& v) { return v.x < -v.w; })) return 0;
+        if (all_outside([](const ClipVertex& v) { return v.y > v.w; })) return 0;
+        if (all_outside([](const ClipVertex& v) { return v.y < -v.w; })) return 0;
+    }
+
+    unsigned outside_mask = 0;
+    for (int k = 0; k < 3; ++k)
+        for (int p = 0; p < kPlaneCount; ++p)
+            if (plane_distance(tri[k], p, gx, gy) < 0.0f) outside_mask |= 1u << p;
+
+    if (outside_mask == 0) {
+        const ClipVertex* v[3] = {&tri[0], &tri[1], &tri[2]};
+        return setup_triangle(v, vp, cull_backfaces, material, out[0]) ? 1 : 0;
+    }
+
+    // Sutherland-Hodgman against only the planes some vertex is outside of.
+    ClipVertex buf_a[3 + kPlaneCount], buf_b[3 + kPlaneCount];
+    ClipVertex* src = buf_a;
+    ClipVertex* dst = buf_b;
+    int n = 3;
+    for (int k = 0; k < 3; ++k) src[k] = tri[k];
+    for (int p = 0; p < kPlaneCount && n >= 3; ++p) {
+        if (!(outside_mask & (1u << p))) continue;
+        int m = 0;
+        for (int i = 0; i < n; ++i) {
+            const ClipVertex& a = src[i];
+            const ClipVertex& b = src[i + 1 == n ? 0 : i + 1];
+            const float da = plane_distance(a, p, gx, gy);
+            const float db = plane_distance(b, p, gx, gy);
+            if (da >= 0.0f) dst[m++] = a;
+            if ((da >= 0.0f) != (db >= 0.0f)) dst[m++] = lerp_vertex(a, b, da / (da - db));
+        }
+        n = m;
+        std::swap(src, dst);
+    }
+
+    int count = 0;
+    for (int i = 1; i + 1 < n; ++i) {
+        const ClipVertex* v[3] = {&src[0], &src[i], &src[i + 1]};
+        if (setup_triangle(v, vp, cull_backfaces, material, out[count])) ++count;
+    }
+    return count;
+}
+
+bool triangle_may_cover(const TriSetup& t, i32 px0, i32 py0, i32 extent) {
+    const i64 span = extent - 1;
+    for (int k = 0; k < 3; ++k) {
+        const i64 e = t.a[k] * px0 + t.b[k] * py0 + t.c[k];
+        const i64 e_max = e + std::max<i64>(t.a[k], 0) * span + std::max<i64>(t.b[k], 0) * span;
+        if (e_max < 0) return false;
+    }
+    return true;
+}
+
+namespace {
+
+// Edge state for one 8x8 block in 32-bit lanes. Only edges that actually cross the block are
+// kept; for those, every value inside the block lies in [lo, hi] with lo < 0 <= hi and
+// hi - lo <= 14 * 2^23, so they fit in int32 and the per-pixel test vectorizes at full width.
+struct BlockEdges {
+    i32 e[3], a[3], b[3];
+};
+
+// One 8x8 block. kEdgeTest=false is the trivially-accepted fast path (block fully inside).
+// Fixed trip counts, 32-bit lanes and branch-free selects so compilers auto-vectorize it.
+template <bool kEdgeTest>
+TW_FORCEINLINE void raster_block(const TriSetup& t, u32 id, i32 bx, i32 by, const BlockEdges& be,
+                                 float* depth, u32* visibility, u32 stride) {
+    const float z_block = t.z[0] + t.z[1] * (float(bx) + 0.5f - t.ox) + t.z[2] * (float(by) + 0.5f - t.oy);
+    // Copy everything into locals: stores through `vis` (u32) may legally alias i32 fields of `be`,
+    // which would force reloads every iteration and block vectorization.
+    const float dzdx = t.z[1], dzdy = t.z[2];
+    const i32 a0 = be.a[0], a1 = be.a[1], a2 = be.a[2];
+    const i32 b0 = be.b[0], b1 = be.b[1], b2 = be.b[2];
+    const i32 c0 = be.e[0], c1 = be.e[1], c2 = be.e[2];
+    for (u32 r = 0; r < kBlockSize; ++r) {
+        float* TW_RESTRICT d = depth + usize(by + i32(r)) * stride + usize(bx);
+        u32* TW_RESTRICT vis = visibility + usize(by + i32(r)) * stride + usize(bx);
+        const float z_row = z_block + dzdy * float(r);
+        const i32 e0 = c0 + b0 * i32(r);
+        const i32 e1 = c1 + b1 * i32(r);
+        const i32 e2 = c2 + b2 * i32(r);
+        for (u32 i = 0; i < kBlockSize; ++i) {
+            // Unconditional loads first: `pass ? id : vis[i]` would otherwise become a branch
+            // around a conditional load, which defeats vectorization.
+            const float z = z_row + dzdx * float(i);
+            const float old_z = d[i];
+            const u32 old_id = vis[i];
+            bool pass = z > old_z;
+            if constexpr (kEdgeTest) {
+                const i32 inside = (e0 + a0 * i32(i)) | (e1 + a1 * i32(i)) | (e2 + a2 * i32(i));
+                pass = pass & (inside >= 0);
+            }
+            d[i] = pass ? z : old_z;
+            vis[i] = pass ? id : old_id;
+        }
+    }
+}
+
+} // namespace
+
+void raster_triangle_in_tile(const TriSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float* depth,
+                             u32* visibility, u32 stride) {
+    constexpr i32 kBlock = i32(kBlockSize);
+    constexpr i32 kSpan = kBlock - 1;
+    const i32 x_begin = std::max(t.min_x, tile_x0) & ~(kBlock - 1);
+    const i32 y_begin = std::max(t.min_y, tile_y0) & ~(kBlock - 1);
+    const i32 x_end = std::min(t.max_x, tile_x0 + i32(kTileSize) - 1);
+    const i32 y_end = std::min(t.max_y, tile_y0 + i32(kTileSize) - 1);
+
+    for (i32 by = y_begin; by <= y_end; by += kBlock) {
+        for (i32 bx = x_begin; bx <= x_end; bx += kBlock) {
+            BlockEdges be{};
+            bool reject = false, accept = true;
+            for (int k = 0; k < 3; ++k) {
+                const i64 e = t.a[k] * bx + t.b[k] * by + t.c[k];
+                const i64 lo = e + std::min<i64>(t.a[k], 0) * kSpan + std::min<i64>(t.b[k], 0) * kSpan;
+                const i64 hi = e + std::max<i64>(t.a[k], 0) * kSpan + std::max<i64>(t.b[k], 0) * kSpan;
+                reject |= hi < 0;
+                accept &= lo >= 0;
+                if (lo < 0) { // edge crosses the block (if not rejected): keep it, it fits in int32
+                    be.e[k] = i32(e);
+                    be.a[k] = i32(t.a[k]);
+                    be.b[k] = i32(t.b[k]);
+                } // else: edge passes everywhere in the block; zero coefficients always pass
+            }
+            if (reject) continue;
+            if (accept)
+                raster_block<false>(t, id, bx, by, be, depth, visibility, stride);
+            else
+                raster_block<true>(t, id, bx, by, be, depth, visibility, stride);
+        }
+    }
+}
+
+} // namespace tw
