@@ -42,7 +42,11 @@
    - Visibility buffer: raster writes only depth + a triangle id (`chunk << 22 | local`). Overdraw
      therefore costs a depth compare and two stores, never shading.
    - `shade_tile` resolves each visible pixel once: perspective-correct attributes from the plane
-     equations, Blinn-Phong + rim + hemispheric ambient, procedural materials, exponential fog,
+     equations, then the triangle's `MaterialDesc` (from the scene's material table,
+     `Lighting::materials`) picks a `ShadingModel`: metal, checker, terrain, animated water with sky
+     reflection, tiled stone, foliage, matte, crystal, emissive. Lighting is key + fill
+     Blinn-Phong, hemispheric ambient and up to 8 windowed point lights; fog is exponential or
+     analytic height fog with sun in-scattering,
      ACES tonemap, 4096-entry sRGB LUT. Background pixels shade a procedural sky.
 
 ## Threading model

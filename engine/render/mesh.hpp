@@ -2,6 +2,9 @@
 
 #include "core/aligned_array.hpp"
 #include "core/types.hpp"
+#include "math/mat4.hpp"
+
+#include <functional>
 
 namespace tw {
 
@@ -24,5 +27,23 @@ Mesh make_torus_knot(int p, int q, float radius, float tube_radius, u32 segments
 
 // Flat grid in the XZ plane centred at the origin, normal +Y, `cells` x `cells` quads.
 Mesh make_ground_plane(float half_extent, u32 cells);
+
+// Grid like make_ground_plane, displaced to y = height(x, z); normals by central differences.
+Mesh make_heightfield(float half_extent, u32 cells, const std::function<float(float, float)>& height);
+
+// Smooth UV sphere centred at the origin.
+Mesh make_uv_sphere(float radius, u32 rings, u32 segments);
+
+// Open or capped frustum along +Y from y = 0 to y = height. r_top = 0 gives a cone (no top cap).
+Mesh make_cylinder(float r_bottom, float r_top, float height, u32 segments, bool caps);
+
+// Axis-aligned box centred at the origin with flat faces.
+Mesh make_box(Vec3 half_extent);
+
+// Faceted double pyramid (crystal): `sides`-gon of `radius` at y = 0, apexes at +top and -bottom.
+Mesh make_bipyramid(u32 sides, float radius, float top, float bottom);
+
+// Appends `src` transformed by `xform` (rotation, translation, uniform scale) to `dst`.
+void append_mesh(Mesh& dst, const Mesh& src, const Mat4& xform);
 
 } // namespace tw

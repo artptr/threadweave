@@ -25,7 +25,8 @@ cmake --preset headless && cmake --build --preset headless   # fastest loop, no 
 ctest --preset headless                                      # unit + portability tests
 ./build/headless/tests/tw_tests raster                       # run tests matching a substring
 ./build/headless/threadweave --headless --frames 120 --out out   # writes out/frame_00119.ppm, prints hash
-./build/headless/tw_bench --threads 1,2,4,8 --frames 200     # per-stage timings + scaling
+./build/headless/tw_bench --threads 1,2,4,8 --frames 200     # per-stage timings + scaling (scene knot)
+./build/headless/tw_bench --scene sanctuary                  # the heavier default app scene
 
 cmake --preset release && cmake --build --preset release     # with SDL3 window (fetched if not installed)
 ./build/release/threadweave                                  # interactive; Esc/Q quits, stats in title
@@ -50,7 +51,7 @@ There is no human in the loop to look at a window. After any rendering change:
 - `engine/jobs` `JobSystem::parallel_for` fork-join pool (not reentrant, call from one thread)
 - `engine/math` `Vec3/Vec4/Mat4`, reverse-Z infinite perspective
 - `engine/render` framebuffer, mesh (SoA), raster (clip/setup/tile raster), shading, pipeline, PPM I/O
-- `engine/demo` the shared demo scene (used by app, bench and tests)
+- `engine/demo` demo scenes behind `Scene` / `make_scene` (`sanctuary` = app default, `knot` = bench default)
 - `app/` CLI + presenters (SDL3 window, headless PPM)
 - `tests/` tiny in-house harness (`TW_TEST`, `TW_EXPECT`), `bench/` `tw_bench`
 - `tools/check_portability.cmake` intrinsics/asm scanner

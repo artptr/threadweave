@@ -1,5 +1,5 @@
 #include "core/timer.hpp"
-#include "demo/demo_scene.hpp"
+#include "demo/scene.hpp"
 #include "jobs/job_system.hpp"
 #include "presenter.hpp"
 #include "render/image_io.hpp"
@@ -19,6 +19,7 @@ struct Options {
     tw::u32 frames = 0; // 0 = run until closed (interactive); headless default below
     tw::u32 save_every = 0;
     std::string out_dir = "out";
+    std::string scene = "sanctuary";
 };
 
 void usage() {
@@ -29,7 +30,9 @@ void usage() {
         "  --threads N         worker threads incl. main (default: all cores)\n"
         "  --size WxH          render resolution (default 1280x720)\n"
         "  --out DIR           headless output directory (default out)\n"
-        "  --save-every K      headless: also save every K-th frame\n");
+        "  --save-every K      headless: also save every K-th frame\n"
+        "  --scene NAME        %.*s (default sanctuary)\n",
+        int(tw::kSceneNames.size()), tw::kSceneNames.data());
 }
 
 bool parse(int argc, char** argv, Options& o) {
@@ -42,6 +45,7 @@ bool parse(int argc, char** argv, Options& o) {
         else if (!std::strcmp(a, "--threads") && (v = next())) o.threads = unsigned(std::strtoul(v, nullptr, 10));
         else if (!std::strcmp(a, "--save-every") && (v = next())) o.save_every = tw::u32(std::strtoul(v, nullptr, 10));
         else if (!std::strcmp(a, "--out") && (v = next())) o.out_dir = v;
+        else if (!std::strcmp(a, "--scene") && (v = next())) o.scene = v;
         else if (!std::strcmp(a, "--size") && (v = next())) {
             unsigned w = 0, h = 0;
             if (std::sscanf(v, "%ux%u", &w, &h) != 2 || w == 0 || h == 0 || w > 8192 || h > 8192) return false;
@@ -72,7 +76,13 @@ int main(int argc, char** argv) {
     tw::JobSystem jobs(opt.threads);
     tw::Pipeline pipeline(jobs);
     tw::Framebuffer fb(opt.width, opt.height);
-    tw::DemoScene scene;
+    std::unique_ptr<tw::Scene> scene_ptr = tw::make_scene(opt.scene);
+    if (!scene_ptr) {
+        std::printf("unknown scene '%s'\n", opt.scene.c_str());
+        usage();
+        return 2;
+    }
+    tw::Scene& scene = *scene_ptr;
 
     std::unique_ptr<tw::Presenter> presenter;
 #ifdef TW_HAS_SDL3
@@ -84,8 +94,8 @@ int main(int argc, char** argv) {
         presenter = tw::make_headless_presenter(opt.out_dir, opt.save_every, opt.frames);
     }
 
-    std::printf("threadweave %ux%u, %u threads, %s\n", opt.width, opt.height, jobs.thread_count(),
-                opt.headless ? "headless" : "window");
+    std::printf("threadweave %ux%u, %u threads, %s, scene %s\n", opt.width, opt.height, jobs.thread_count(),
+                opt.headless ? "headless" : "window", opt.scene.c_str());
 
     const double start = tw::now_seconds();
     double sum_ms = 0, sum_xform = 0, sum_setup = 0, sum_raster = 0;

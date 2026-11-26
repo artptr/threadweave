@@ -1,4 +1,5 @@
 #include "demo/demo_scene.hpp"
+#include "demo/sanctuary_scene.hpp"
 #include "jobs/job_system.hpp"
 #include "render/image_io.hpp"
 #include "render/pipeline.hpp"
@@ -10,15 +11,19 @@ using namespace tw;
 
 namespace {
 
-u64 render_hash(unsigned threads, double t, Framebuffer& fb) {
+u64 render_hash(unsigned threads, double t, Framebuffer& fb, Scene& scene) {
     JobSystem jobs(threads);
     Pipeline pipeline(jobs);
-    DemoScene scene;
     scene.update(t);
     pipeline.render(scene.instances(), scene.camera(), scene.lighting(), fb);
     // Render twice: the second frame reuses warm buffers and must not differ.
     pipeline.render(scene.instances(), scene.camera(), scene.lighting(), fb);
     return hash_color(fb);
+}
+
+u64 render_hash(unsigned threads, double t, Framebuffer& fb) {
+    DemoScene scene;
+    return render_hash(threads, t, fb, scene);
 }
 
 } // namespace
@@ -44,4 +49,24 @@ TW_TEST(demo_frame_is_not_trivial) {
         }
     TW_EXPECT(colors.size() > 500);
     TW_EXPECT(covered > fb.width() * fb.height() / 4);
+}
+
+TW_TEST(sanctuary_determinism_across_thread_counts) {
+    SanctuaryScene scene; // built once: construction is independent of the job system
+    Framebuffer a(320, 180), b(320, 180), c(320, 180);
+    const u64 h1 = render_hash(1, 7.25, a, scene);
+    const u64 h5 = render_hash(5, 7.25, b, scene);
+    const u64 h8 = render_hash(8, 7.25, c, scene);
+    TW_EXPECT(h1 == h5);
+    TW_EXPECT(h1 == h8);
+
+    std::unordered_set<u32> colors;
+    u32 covered = 0;
+    for (u32 y = 0; y < a.height(); ++y)
+        for (u32 x = 0; x < a.width(); ++x) {
+            colors.insert(a.color()[y * a.stride() + x]);
+            covered += a.visibility_at(x, y) != kNoTriangle;
+        }
+    TW_EXPECT(colors.size() > 2000);
+    TW_EXPECT(covered > a.width() * a.height() / 2);
 }

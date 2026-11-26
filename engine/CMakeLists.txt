@@ -8,6 +8,8 @@ add_library(threadweave STATIC
     render/pipeline.cpp
     render/image_io.cpp
     demo/demo_scene.cpp
+    demo/sanctuary_scene.cpp
+    demo/scene.cpp
 )
 add_library(tw::engine ALIAS threadweave)
 

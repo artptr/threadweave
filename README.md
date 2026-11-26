@@ -5,9 +5,14 @@ An experimental 3D engine and tech demo that tries to get the most visual effect
 while staying strictly portable: standard C++20, **no intrinsics, no assembly**. Vector units are
 reached through code the compiler can auto-vectorize.
 
-Current demo: a 148k-triangle torus knot over a fogged checker ground, with a procedural sky,
-Blinn-Phong + rim lighting, ACES tonemapping and sRGB output. It runs at about 190 fps at 1280×720
-on a 10-core Apple Silicon laptop (see [docs/PERFORMANCE.md](docs/PERFORMANCE.md)).
+Demo scenes (`--scene NAME`):
+
+- `sanctuary` (default): a ruined ring of columns on an island at golden hour. A gold torus knot
+  floats over the altar, six orbs circle it as coloured point lights, and around it are procedural
+  terrain, animated water reflecting the sky, a forest of ~500 trees, crystal clusters and height
+  fog. About 244k triangles, ~105 fps at 1280×720 on a 10-core Apple Silicon laptop.
+- `knot`: the milestone-1 scene, a 148k-triangle torus knot over a fogged checker ground, ~200 fps.
+  `tw_bench` uses it by default so numbers stay comparable (see [docs/PERFORMANCE.md](docs/PERFORMANCE.md)).
 
 ## How it renders
 
@@ -42,7 +47,8 @@ ctest --preset headless
 ./build/headless/tw_bench --threads 1,2,4,8
 ```
 
-App options: `--headless`, `--frames N`, `--threads N`, `--size WxH`, `--out DIR`, `--save-every K`.
+App options: `--scene NAME`, `--headless`, `--frames N`, `--threads N`, `--size WxH`, `--out DIR`,
+`--save-every K`. `tw_bench` also takes `--scene` (default `knot`).
 
 Other presets: `debug`, `relwithdebinfo`, `native` (adds `-march=native`, for local benchmarks only),
 `asan`, `tsan`, `vecreport` (prints auto-vectorization remarks).

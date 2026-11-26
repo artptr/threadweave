@@ -65,6 +65,8 @@ void Pipeline::render(std::span<const MeshInstance> instances, const Camera& cam
 
     ShadeFrame shade;
     shade.lighting = lighting;
+    if (shade.lighting.materials.empty()) shade.lighting.materials = default_materials();
+    TW_CHECK(lighting.point_count <= kMaxPointLights);
     shade.camera_pos = camera.position;
     shade.cam_forward = normalize(camera.target - camera.position);
     shade.cam_right = normalize(cross(shade.cam_forward, camera.up));

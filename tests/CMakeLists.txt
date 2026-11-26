@@ -4,6 +4,7 @@ add_executable(tw_tests
     test_jobs.cpp
     test_raster.cpp
     test_determinism.cpp
+    test_mesh.cpp
 )
 target_link_libraries(tw_tests PRIVATE tw::engine tw::warnings)
 

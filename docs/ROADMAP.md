@@ -24,6 +24,7 @@ presenters, tests (fill rule, clipping, determinism), benchmark, CI.
 - [ ] Normal mapping, simple PBR (GGX) materials
 
 ## Milestone 4 — demo
-- [ ] Scene/timeline system, camera paths
-- [ ] Larger scenes (procedural terrain, instanced geometry)
+- [ ] Scene/timeline system, camera paths (`Scene` interface + `--scene` exist; no timeline yet)
+- [x] Larger scenes: `sanctuary` (procedural terrain, water, forest, ruins, point lights, ~244k triangles)
+- [ ] Instanced geometry without merging (per-instance transform of shared meshes in one pass)
 - [ ] Dynamic resolution to hold a frame-time target

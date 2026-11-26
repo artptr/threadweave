@@ -1,10 +1,12 @@
 // Fixed-scene benchmark: renders the demo on a fixed timeline for each requested thread count
 // and reports per-stage averages plus scaling vs. the first entry.
 //
-//   tw_bench [--threads 1,2,4,8] [--frames 200] [--warmup 20] [--size 1280x720]
+//   tw_bench [--threads 1,2,4,8] [--frames 200] [--warmup 20] [--size 1280x720] [--scene knot]
+//
+// The default scene stays "knot" so numbers remain comparable with docs/PERFORMANCE.md history.
 
 #include "core/timer.hpp"
-#include "demo/demo_scene.hpp"
+#include "demo/scene.hpp"
 #include "jobs/job_system.hpp"
 #include "render/pipeline.hpp"
 
@@ -41,6 +43,7 @@ int main(int argc, char** argv) {
     for (unsigned t = 1; t < hw; t *= 2) threads.push_back(t);
     threads.push_back(hw);
     u32 frames = 200, warmup = 20, width = 1280, height = 720;
+    std::string scene_name = "knot";
 
     for (int i = 1; i < argc; i += 2) {
         const char* a = argv[i];
@@ -48,6 +51,7 @@ int main(int argc, char** argv) {
         if (!v) { std::fprintf(stderr, "missing value for %s\n", a); return 2; }
         if (!std::strcmp(a, "--threads")) threads = parse_list(v);
         else if (!std::strcmp(a, "--frames")) frames = u32(std::strtoul(v, nullptr, 10));
+        else if (!std::strcmp(a, "--scene")) scene_name = v;
         else if (!std::strcmp(a, "--warmup")) warmup = u32(std::strtoul(v, nullptr, 10));
         else if (!std::strcmp(a, "--size")) {
             if (std::sscanf(v, "%ux%u", &width, &height) != 2) return 2;
@@ -55,10 +59,16 @@ int main(int argc, char** argv) {
     }
     if (frames == 0 || threads.empty()) return 2;
 
-    DemoScene scene;
+    const std::unique_ptr<Scene> scene_ptr = make_scene(scene_name);
+    if (!scene_ptr) {
+        std::fprintf(stderr, "unknown scene %s (have: %.*s)\n", scene_name.c_str(), int(kSceneNames.size()),
+                     kSceneNames.data());
+        return 2;
+    }
+    Scene& scene = *scene_ptr;
     Framebuffer fb(width, height);
-    std::printf("threadweave bench: %ux%u, %u frames (+%u warmup), hw threads %u\n", width, height, frames, warmup,
-                hw);
+    std::printf("threadweave bench: scene %s, %ux%u, %u frames (+%u warmup), hw threads %u\n", scene_name.c_str(),
+                width, height, frames, warmup, hw);
     std::printf("%8s %9s %8s %8s %13s %9s %9s %8s %8s\n", "threads", "frame ms", "xform", "setup", "raster+shade",
                 "rast cpu", "shade cpu", "fps", "speedup");
 

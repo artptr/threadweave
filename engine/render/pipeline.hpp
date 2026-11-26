@@ -17,7 +17,7 @@ class JobSystem;
 struct MeshInstance {
     const Mesh* mesh = nullptr;
     Mat4 model = Mat4::identity(); // rotation + translation + uniform scale only
-    u32 material = kMaterialMetal;
+    u32 material = kMaterialMetal; // index into Lighting::materials (or default_materials())
 };
 
 struct Camera {

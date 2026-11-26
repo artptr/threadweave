@@ -65,3 +65,31 @@ clear) and shade. Before = one run, after = mean of two runs:
 
 Raster CPU time −40%. Shading is now ~85% of the raster+shade stage and is the next target
 (SoA packets, cheaper sky, avoiding per-pixel `exp`/`normalize` where possible).
+
+### 2026-11-27 — material table, point lights, height fog; `sanctuary` scene
+
+Shading now looks up a per-scene `MaterialDesc` and switches on its `ShadingModel`, adds point
+lights and optional height fog. The knot scene renders bit-identically (last-frame hash of the
+120-frame headless run unchanged), but the more general shader costs some time. A/B on the knot
+scene, 200 frames, same session:
+
+| threads | frame ms (before → after) | raster+shade wall | shade cpu     |
+|--------:|--------------------------:|------------------:|--------------:|
+| 1       | 33.30 → 34.97             | 27.38 → 28.98     | 23.23 → 24.76 |
+| 8       | 4.86 → 5.03               | 3.70 → 3.87       | 24.56 → 25.99 |
+
+Shade CPU +6%. Shading in SoA packets grouped by material (ROADMAP) should recover this.
+
+New `sanctuary` scene (`tw_bench --scene sanctuary`, 244,060 triangles submitted, ~56k after
+culling/clipping, 6 point lights), 150 frames:
+
+| threads | frame ms | xform | setup | raster+shade | rast cpu | shade cpu | fps   | speedup |
+|--------:|---------:|------:|------:|-------------:|---------:|----------:|------:|--------:|
+| 1       | 66.91    | 0.56  | 7.18  | 59.18        | 6.82     | 52.34     | 14.9  | 1.00×   |
+| 2       | 34.22    | 0.38  | 3.91  | 29.93        | 6.94     | 52.83     | 29.2  | 1.96×   |
+| 4       | 17.98    | 0.34  | 2.19  | 15.45        | 7.13     | 54.41     | 55.6  | 3.72×   |
+| 8       | 9.59     | 0.33  | 1.25  | 8.01         | 7.40     | 56.00     | 104.3 | 6.98×   |
+| 10      | 9.53     | 0.37  | 1.22  | 7.94         | 9.11     | 66.54     | 104.9 | 7.02×   |
+
+Shading is ~88% of tile CPU time here (most pixels are lit by several point lights and use
+`sin`/`atan2`-based procedural patterns), so shading is the clear next optimization target.
