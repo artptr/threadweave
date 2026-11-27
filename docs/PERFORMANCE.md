@@ -362,3 +362,53 @@ lights are each about a quarter, half of that in cube-map lookups.
   shade CPU. The per-tile frustum test is 16 sphere-plane tests.
 
 Kept as `ROADMAP` items: halos at half resolution, cube-map lookups in packets.
+
+### 2026-11-27 — transparency (per-pixel k-buffer); stained glass and additive flames in `castle`
+
+Scenes without transparent materials take the unchanged opaque path: the hashes of sanctuary,
+knot, jungle and castle (before glass was added) at t = 50 s are bit-identical before and after.
+`cover_block`, the transparent coverage kernel, is loop-vectorized at full width
+(`vectorized loop (vectorization width: 16)`: byte masks, float compares); `raster_block` is
+unchanged (width 4). `headless` preset, 1280×720, 4x MSAA, Apple M1 Pro (10 threads).
+
+Knot (`tw_bench`, 200 frames, no transparency), two runs each, before → after:
+
+| threads |        | frame ms      | raster+shade  | rast cpu      | shade cpu     |
+|--------:|--------|--------------:|--------------:|--------------:|--------------:|
+| 1       | before | 88.34, 90.66  | 73.14, 75.05  | 13.87, 14.23  | 50.70, 51.89  |
+| 1       | after  | 86.25, 88.92  | 70.97, 73.24  | 13.94, 14.33  | 48.42, 49.88  |
+| 8       | before | 13.40, 14.48  | 10.13, 11.04  | 15.50, 16.95  | 53.28, 57.90  |
+| 8       | after  | 13.10, 13.30  | 9.84, 10.01   | 15.51, 15.86  | 50.81, 52.18  |
+
+Within noise: one more pointer test per pixel and the tile-slot lookup.
+
+Castle (`tw_bench --scene castle`, 60 frames; after = with stained-glass windows and additive
+flames), before → after:
+
+| threads | frame ms        | shadow        | raster+shade    | rast cpu      | shade cpu       | shade/px      |
+|--------:|----------------:|--------------:|----------------:|--------------:|----------------:|--------------:|
+| 1       | 281.62 → 281.10 | 34.79 → 34.02 | 239.63 → 239.85 | 19.49 → 19.43 | 220.11 → 220.41 | 1.068 → 1.078 |
+| 8       | 40.03 → 39.59   | 6.08 → 5.90   | 32.30 → 32.05   | 21.31 → 21.17 | 235.62 → 233.53 | 1.068 → 1.078 |
+
+The bench frames see little glass; the flames were already shaded. Where glass fills the view (the
+headless app at t = 36 s, a south window close up, 30 frames, 10 threads): 39.74 → 43.23 ms
+(+9%), 49 tiles with fragment lists, 78,885 fragments (8.6% of the pixels). Glass costs more than
+an opaque surface: it runs its own point-light loop lit from both sides, with cube-map lookups on
+whichever side each light is.
+
+### 2026-11-27 — `sanctuary`: semi-transparent crystals and orbs
+
+Crystal clusters, spires and the shard ring (`kCrystal`, two-sided, opacity 0.45, still casting
+through their own mesh as shadow proxy) and the six orbs (`kEmissive`, opacity 0.6, no longer
+casting) are blended. ~30–55k fragments per frame in ~55–65 tiles. `tw_bench --scene sanctuary`,
+60 frames, 1280×720, 4x MSAA, two runs each, before → after:
+
+| threads |        | frame ms        | shadow        | raster+shade    | rast cpu      | shade cpu       | shade/px |
+|--------:|--------|----------------:|--------------:|----------------:|--------------:|----------------:|---------:|
+| 1       | before | 168.22, 165.77  | 25.86, 25.21  | 133.49, 131.86  | 22.07, 21.78  | 99.82, 98.68    | 1.200    |
+| 1       | after  | 166.90, 168.84  | 23.83, 24.28  | 135.07, 136.47  | 22.63, 22.90  | 101.19, 102.15  | 1.234    |
+| 8       | before | 25.10, 24.85    | 4.85, 4.86    | 18.42, 18.17    | 25.35, 24.83  | 107.25, 105.34  | 1.200    |
+| 8       | after  | 24.91, 25.26    | 4.69, 4.78    | 18.45, 18.67    | 25.69, 25.97  | 106.88, 108.42  | 1.234    |
+
+Frame time within noise: fragment raster (+~1 ms rast cpu) and fragment shading (+~2% shade cpu,
++0.034 evaluations per pixel) are paid for by the orbs leaving the shadow maps (−1.5 ms shadow).

@@ -8,9 +8,9 @@ reached through code the compiler can auto-vectorize.
 Demo scenes (`--scene NAME`):
 
 - `sanctuary` (default): a ruined ring of columns on an island at golden hour. A gold torus knot
-  floats over the altar, six orbs circle it as coloured point lights, and around it are procedural
-  terrain, animated water reflecting the sky, a forest of ~500 trees, crystal clusters and height
-  fog, with dynamic cascaded sun shadows, and each orb casts shadows from its own light, plus
+  floats over the altar, six translucent glowing orbs circle it as coloured point lights, and around
+  it are procedural terrain, animated water reflecting the sky, a forest of ~500 trees,
+  semi-transparent crystal clusters and height fog, with dynamic cascaded sun shadows, and each orb casts shadows from its own light, plus
   screen-space ambient occlusion and 4x MSAA. About 244k triangles, ~41 fps at 1280×720 on a
   10-core Apple Silicon laptop (~52 fps with `--msaa 1`).
 - `jungle`: a lost Maya-style city swallowed by rainforest on a humid morning. A nine-tier pyramid
@@ -22,7 +22,8 @@ Demo scenes (`--scene NAME`):
   same laptop (~31 fps with `--msaa 1`).
 - `castle`: a medieval castle on a moonlit night. A great hall with bump-mapped ashlar walls,
   flagstones and a timber roof, a hearth, wall torches, suits of polished plate armour, weapon
-  trophies, banners and long tables; moonlight falls through its tall windows across the floor.
+  trophies, banners and long tables; moonlight falls through its tall stained-glass windows
+  across the floor.
   Outside: a cobbled courtyard with a well and a brazier, curtain walls, towers and a gatehouse,
   wooded hills and a starry sky with the moon. Three guards patrol carrying torches whose light
   casts moving shadows, and the camera flies a 96-second loop from the hall out over the courtyard
@@ -53,6 +54,11 @@ in the same pass, and dense meshes can cast through a lower-detail shadow proxy.
 lights are culled per tile against its sub-frustum and depth range before shading. Screen-space
 ambient occlusion runs between raster and shade at half resolution, from the depth plane and the
 visibility buffer's normals.
+
+Transparent materials (alpha-blended, additive, and glass with fresnel and per-channel tint) are
+rasterized after a tile's opaque surfaces into per-pixel lists of the four nearest fragments,
+tested against the opaque depth per MSAA sample, and composited back to front in linear HDR before
+the tonemap. The result does not depend on submission order.
 
 The output is bit-identical for any thread count. Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 

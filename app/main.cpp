@@ -142,6 +142,9 @@ int main(int argc, char** argv) {
                     sum_setup / frame, sum_raster / frame, sum_ao / frame);
         std::printf("triangles: %u submitted, %u rasterized, %u setup chunks, %u shadow setups\n",
                     s.triangles_in, s.triangles_setup, s.setup_chunks, s.shadow_triangles);
+        if (s.transparent_tiles > 0)
+            std::printf("transparency: %u tiles with fragment lists, %u fragments\n", s.transparent_tiles,
+                        s.fragments);
         if (opt.headless) std::printf("last frame hash: %016llx\n", static_cast<unsigned long long>(tw::hash_color(fb)));
     }
     return 0;

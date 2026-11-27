@@ -754,7 +754,96 @@ TW_NOINLINE Vec3 shade_flame(const MaterialDesc& m, const Surface& s, float time
     const float core = smoothstep(0.25f, 1.0f, ndv) * (0.45f + 0.55f * turb);
     const Vec3 col = lerp(m.rim_color, m.base, core);
     const float c2 = core * core;
-    return col * (m.param[0] * (0.3f + 0.9f * turb)) + Vec3{1.0f, 0.9f, 0.7f} * (m.param[1] * c2 * c2);
+    const Vec3 c =
+        col * (m.param[0] * (0.3f + 0.9f * turb)) + Vec3{1.0f, 0.9f, 0.7f} * (m.param[1] * c2 * c2);
+    // Blended additively, the edges thin out to nothing: a flame without a hard silhouette.
+    if (m.blend == Blend::kAdditive) return c * smoothstep(0.0f, 0.55f, ndv * (0.75f + 0.5f * turb));
+    return c;
+}
+
+// Glass (ShadingModel::kGlass): Schlick fresnel reflection of the sky (or uniform surroundings),
+// sharp highlights, light scattered by hazy glass from either side, optional leaded stained-glass
+// quarries. `n` faces the eye. Includes the point lights. Returns emitted light and transmittance.
+struct GlassShaded {
+    Vec3 c, transmit;
+};
+TW_NOINLINE GlassShaded shade_glass(const MaterialDesc& m, const ShadeFrame& f, u32 mask, const Surface& s) {
+    const Lighting& L = f.lighting;
+    const Vec3 n = s.n, v = s.v, pos = s.pos;
+    const float ndv = max0(dot(n, v));
+    const float k = 1.0f - ndv;
+    const float k2 = k * k;
+    const float fres = m.param[0] + (1.0f - m.param[0]) * (k2 * k2 * k);
+    Vec3 env;
+    if (m.rim > 0.0f) {
+        env = m.rim_color * m.rim;
+    } else {
+        Vec3 r = n * (2.0f * dot(n, v)) - v;
+        r.y = std::fabs(r.y);
+        env = sky_color(f, normalize(r), s.key_dir);
+    }
+
+    // Stained glass: diamond quarries in the plane of the dominant normal axis, lead between them.
+    Vec3 tint = m.base;
+    float lead = 0.0f;
+    if (m.param[1] > 0.0f) {
+        const float ax = std::fabs(n.x), ay = std::fabs(n.y), az = std::fabs(n.z);
+        const float u = ax >= ay && ax >= az ? pos.z : pos.x;
+        const float w = ax >= ay && ax >= az ? pos.y : (az >= ay ? pos.y : pos.z);
+        const float size = m.param[1];
+        const float a = (u + w) / size, b = (u - w) / size;
+        const float fa = fract(a), fb = fract(b);
+        // World distance to the nearest came centre line (a, b change by sqrt(2) / size per unit).
+        const float edge = std::min(std::min(fa, 1.0f - fa), std::min(fb, 1.0f - fb)) * size * 0.70710678f;
+        const float footprint = s.dist * 2.0f * f.tan_half_fovy / float(f.height); // one pixel, world
+        constexpr float kCame = 0.011f;                                            // half width
+        lead = 1.0f - smoothstep(kCame - footprint, kCame + footprint, edge);
+        const u32 h = hash3i(i32(std::floor(a)), i32(std::floor(b)), 9173);
+        constexpr Vec3 kJewels[5] = {{0.78f, 0.07f, 0.05f},
+                                     {0.08f, 0.2f, 0.82f},
+                                     {0.92f, 0.62f, 0.1f},
+                                     {0.1f, 0.58f, 0.2f},
+                                     {0.5f, 0.12f, 0.62f}};
+        tint = lerp(m.base, kJewels[h % 5u], m.param[3]) * (0.8f + 0.2f * hash_unit(h >> 8));
+    }
+
+    // Light reaching the surface: from both sides for the scattering glass, the eye's side only
+    // for highlights and for the lead.
+    const float ndl = dot(n, s.key_dir);
+    const Vec3 base_light = s.ambient + s.fill;
+    Vec3 both = base_light + s.key * std::fabs(ndl);
+    Vec3 front = base_light + s.key * max0(ndl);
+    const float s2 = s.spec * s.spec; // ^128
+    Vec3 hl = ndl > 0.0f ? s.key * s2 : Vec3{};
+    for (; mask; mask &= mask - 1) {
+        const u32 i = u32(std::countr_zero(mask));
+        const PointLight& pl = L.points[i];
+        const Vec3 d = pl.position - pos;
+        const float d2 = dot(d, d);
+        const float r2 = pl.radius * pl.radius;
+        if (d2 >= r2) continue;
+        const float inv_dist = 1.0f / std::sqrt(d2);
+        const Vec3 l = d * inv_dist;
+        const float nl = dot(n, l);
+        const float x = 1.0f - d2 / r2;
+        float atten = x * x / (1.0f + d2);
+        if (f.shadow.point_depth[i])
+            atten *=
+                point_visibility(f.shadow, f.shadow.point_depth[i], -d, d2 * inv_dist, nl >= 0.0f ? n : -n);
+        if (atten == 0.0f) continue;
+        both += pl.color * (atten * std::fabs(nl));
+        if (nl > 0.0f) {
+            front += pl.color * (atten * nl);
+            const float x64 = pow64(max0(dot(n, normalize(l + v))));
+            hl += pl.color * (atten * x64 * x64);
+        }
+    }
+
+    const float haze = m.param[2];
+    const Vec3 pane = env * fres + hl * m.specular + tint * both * (haze * (1.0f - fres));
+    const Vec3 pane_t = tint * ((1.0f - fres) * (1.0f - haze));
+    const Vec3 lead_c = Vec3{0.045f, 0.045f, 0.05f} * front + hl * (0.15f * m.specular);
+    return {lerp(pane, lead_c, lead), pane_t * (1.0f - lead)};
 }
 
 // atan2 from a minimax polynomial on [0, 1] (error ~1e-5 rad) and octant folding: plain float
@@ -808,8 +897,15 @@ TW_NOINLINE Vec3 point_scatter(const ShadeFrame& f, u32 mask, Vec3 dir, float le
     return sum * L.point_scatter;
 }
 
+// kFragment: a transparent fragment (Blend != kOpaque). It gets no SSAO (that belongs to the
+// opaque surface behind it), and instead of a colour it returns what it adds to the pixel, with
+// its per-channel transmittance in `transmit`, such that pixel = result + transmit * behind, where
+// `behind` is the colour already composited behind it as seen from the camera (fog and halos
+// included). See the derivation at the end of the function.
+template <bool kFragment>
 TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chunk_setups,
-                                const PointConsts& pc, u32 id, float sx, float sy, i32 px, i32 py) {
+                                const PointConsts& pc, u32 id, float sx, float sy, i32 px, i32 py,
+                                Vec3* transmit = nullptr) {
     const Lighting& L = f.lighting;
     const Vec3 key_dir = pc.key_dir, fill_dir = pc.fill_dir;
     if (id == kNoTriangle) {
@@ -829,20 +925,23 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     const float fy = sy - t.oy;
     auto plane = [&](const float p[3]) { return p[0] + p[1] * fx + p[2] * fy; };
     const float w = 1.0f / plane(t.inv_w);
-    const Vec3 n = normalize(Vec3{plane(t.attr[0]), plane(t.attr[1]), plane(t.attr[2])});
+    Vec3 n = normalize(Vec3{plane(t.attr[0]), plane(t.attr[1]), plane(t.attr[2])});
     const Vec3 pos = Vec3{plane(t.attr[3]), plane(t.attr[4]), plane(t.attr[5])} * w;
     const Vec3 to_eye = f.camera_pos - pos;
     const float dist = length(to_eye);
     const Vec3 v = to_eye * (1.0f / dist);
+    if (m.two_sided && dot(n, v) < 0.0f) n = -n; // back face: shade the side we see
 
     // Key light after shadowing. The lookup is skipped where the key light cannot contribute
     // anyway: faces turned away from it (foliage's wrapped diffuse reaches a bit further),
-    // emissive surfaces. Water shades with its own wave normal, so it always looks up.
+    // emissive surfaces. Water shades with its own wave normal, so it always looks up. Glass is
+    // lit from both sides: it looks up on the side the light comes from.
     float sun = 1.0f;
     const float sun_from = m.model == ShadingModel::kFoliage ? -0.4f : 0.0f;
+    const Vec3 sun_n = m.model == ShadingModel::kGlass && dot(n, key_dir) < 0.0f ? -n : n;
     if (f.shadow.cascades != 0 && m.model != ShadingModel::kEmissive && m.model != ShadingModel::kFlame &&
-        (dot(n, key_dir) > sun_from || m.model == ShadingModel::kWater))
-        sun = sun_visibility(f.shadow, pos, n);
+        (dot(sun_n, key_dir) > sun_from || m.model == ShadingModel::kWater))
+        sun = sun_visibility(f.shadow, pos, sun_n);
     const Vec3 key = L.key_color * sun;
 
     const float n_dot_l = max0(dot(n, key_dir));
@@ -852,7 +951,7 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     // Ambient occlusion darkens the light standing in for indirect bounce: the sky
     // hemisphere and the fill. Water reflects the sky instead; emissive is unlit.
     float ao = 1.0f;
-    if (f.ao.ao && m.model != ShadingModel::kWater && m.model != ShadingModel::kEmissive &&
+    if (!kFragment && f.ao.ao && m.model != ShadingModel::kWater && m.model != ShadingModel::kEmissive &&
         m.model != ShadingModel::kFlame)
         ao = ssao_at(f.ao, px, py, w);
     const Vec3 ambient = lerp(pc.amb_ground, pc.amb_sky, n.y * 0.5f + 0.5f) * ao;
@@ -864,6 +963,7 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     Vec3 pl_normal = n;
     float spec_k = m.specular;
     bool point_lit = true; // false: the material added the point lights itself (or is unlit)
+    Vec3 glass_t{};        // kGlass: per-channel transmittance
     switch (m.model) {
     case ShadingModel::kChecker: {
         const int cx = static_cast<int>(std::floor(pos.x));
@@ -989,6 +1089,14 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
         point_lit = false;
         break;
     }
+    case ShadingModel::kGlass: {
+        const Surface surf{pos, n, v, dist, key, key_dir, ambient, fill, light, spec, ao};
+        const GlassShaded g = shade_glass(m, f, pc.lit_mask, surf);
+        c = g.c;
+        glass_t = g.transmit;
+        point_lit = false;
+        break;
+    }
     case ShadingModel::kCrystal: {
         const float rb = 1.0f - max0(dot(n, v));
         c = m.base * (light * 0.6f + Vec3{m.param[0], m.param[0], m.param[0]}) + key * (m.specular * spec) +
@@ -1035,9 +1143,47 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
         s *= s;
         fog_color += L.key_color * (L.fog_sun_scatter * s);
     }
-    c = lerp(fog_color, c, fog);
-    if (pc.scatter_mask) c += point_scatter(f, pc.scatter_mask, -v, dist);
-    return c;
+    if constexpr (kFragment) {
+        // The surface emits E (its colour times opacity, or glass's reflection and glow) and
+        // transmits T of what lies behind it. Seen from the camera through fog transmittance
+        // `fog` and halo light S in front of it, the pixel is
+        //     fog * (E + T * X) + (1 - fog) * F + S
+        // with X the background as seen at the surface. The background as composited so far
+        // (B, seen from the camera) is fog * X + (1 - fog) * F + S, so the pixel equals
+        //     fog * E + (1 - T) * ((1 - fog) * F + S) + T * B:
+        // the fragment adds the fog and halo in front of it in proportion to what it hides.
+        // Additive surfaces hide nothing (T = 1) and only their fogged light adds.
+        const Vec3 one{1.0f, 1.0f, 1.0f};
+        Vec3 tr;
+        if (m.model == ShadingModel::kGlass) {
+            tr = glass_t;
+        } else {
+            // Coverage: opacity, shaped per model. Emissive bodies are thicker through the middle
+            // than at the rim; crystal turns opaque towards grazing angles (fresnel-like) and
+            // filters what it transmits through its own colour.
+            float a = m.opacity;
+            Vec3 tint = one;
+            const float ndv = max0(dot(n, v));
+            if (m.model == ShadingModel::kEmissive) {
+                a *= 0.3f + 0.7f * ndv;
+            } else if (m.model == ShadingModel::kCrystal) {
+                const float rb = 1.0f - ndv;
+                a += (1.0f - a) * (rb * rb);
+                tint = m.base * (1.0f / std::max({m.base.x, m.base.y, m.base.z, 1e-6f}));
+            }
+            c = c * a;
+            tr = m.blend == Blend::kAdditive ? one : tint * (1.0f - a);
+        }
+        *transmit = tr;
+        if (m.model != ShadingModel::kGlass && m.blend == Blend::kAdditive) return c * fog;
+        Vec3 front = fog_color * (1.0f - fog);
+        if (pc.scatter_mask) front += point_scatter(f, pc.scatter_mask, -v, dist);
+        return c * fog + (one - tr) * front;
+    } else {
+        c = lerp(fog_color, c, fog);
+        if (pc.scatter_mask) c += point_scatter(f, pc.scatter_mask, -v, dist);
+        return c;
+    }
 }
 } // namespace
 
@@ -1073,12 +1219,95 @@ TW_NOINLINE u32 resolve_edge_pixel(const ShadeFrame& f, const TriSetup* const* c
     Vec3 acc{};
     for (u32 g = 0; g < groups; ++g) {
         const float inv = 1.0f / float(gn[g] * u32(kSubpixel));
-        const Vec3 c = shade_point(f, chunk_setups, pc, gid[g], float(px) + (0.5f + float(gox[g]) * inv),
-                                   float(py) + (0.5f + float(goy[g]) * inv), px, py);
+        const Vec3 c =
+            shade_point<false>(f, chunk_setups, pc, gid[g], float(px) + (0.5f + float(gox[g]) * inv),
+                               float(py) + (0.5f + float(goy[g]) * inv), px, py);
         acc += tonemap3(c, exposure) * float(gn[g]);
         ++shaded;
     }
     return quantize(acc * (1.0f / float(kMaxSamples)), lut);
+}
+
+// Pixel with transparent fragments (any sample count). Shades the opaque surfaces of its samples
+// once per distinct triangle and each fragment once at the centroid of the samples it covers, then
+// composites every sample back to front in linear HDR (pixel = emitted + transmittance * behind),
+// tonemaps it and averages the samples. Samples that see the same opaque surface through the same
+// fragments composite once. Adds the number of shading evaluations to `shaded`.
+template <u32 kSamples>
+TW_NOINLINE u32 resolve_transparent_pixel(const ShadeFrame& f, const TriSetup* const* chunk_setups,
+                                          const PointConsts& pc, const u32 (&ids)[kMaxSamples],
+                                          const FragmentTile& ft, usize li, i32 px, i32 py, const u8* lut,
+                                          u32& shaded) {
+    const i32(*offs)[2] = kSamples == 1 ? kSampleOffsets1 : kSampleOffsets4;
+    auto centroid = [&](u32 mask, float& sx, float& sy) {
+        i32 ox = 0, oy = 0, n = 0;
+        for (u32 s = 0; s < kSamples; ++s)
+            if (mask >> s & 1u) {
+                ox += offs[s][0];
+                oy += offs[s][1];
+                ++n;
+            }
+        const float inv = 1.0f / float(n * kSubpixel);
+        sx = float(px) + (0.5f + float(ox) * inv);
+        sy = float(py) + (0.5f + float(oy) * inv);
+    };
+
+    // Opaque surfaces, grouped by triangle as in resolve_edge_pixel.
+    u32 gid[kSamples], gmask[kSamples], group_of[kSamples];
+    u32 groups = 0;
+    for (u32 s = 0; s < kSamples; ++s) {
+        u32 g = 0;
+        while (g < groups && gid[g] != ids[s]) ++g;
+        if (g == groups) {
+            gid[g] = ids[s];
+            gmask[g] = 0;
+            ++groups;
+        }
+        gmask[g] |= 1u << s;
+        group_of[s] = g;
+    }
+    Vec3 opaque[kSamples];
+    for (u32 g = 0; g < groups; ++g) {
+        float sx, sy;
+        centroid(gmask[g], sx, sy);
+        opaque[g] = shade_point<false>(f, chunk_setups, pc, gid[g], sx, sy, px, py);
+        ++shaded;
+    }
+
+    // Fragments, nearest first.
+    const u32 count = ft.count[li];
+    Vec3 emit[kMaxFragments], trans[kMaxFragments];
+    u32 fmask[kMaxFragments];
+    for (u32 l = 0; l < count; ++l) {
+        fmask[l] = ft.mask[l * kTilePixels + li];
+        float sx, sy;
+        centroid(fmask[l], sx, sy);
+        emit[l] =
+            shade_point<true>(f, chunk_setups, pc, ft.id[l * kTilePixels + li], sx, sy, px, py, &trans[l]);
+        ++shaded;
+    }
+
+    const float exposure = f.lighting.exposure;
+    u32 key[kSamples];
+    Vec3 mapped[kSamples];
+    Vec3 acc{};
+    for (u32 s = 0; s < kSamples; ++s) {
+        u32 through = 0; // fragments in front of this sample
+        for (u32 l = 0; l < count; ++l) through |= (fmask[l] >> s & 1u) << l;
+        key[s] = group_of[s] | through << 8;
+        u32 prev = 0;
+        while (prev < s && key[prev] != key[s]) ++prev;
+        if (prev < s) {
+            mapped[s] = mapped[prev];
+        } else {
+            Vec3 c = opaque[group_of[s]];
+            for (u32 l = count; l-- > 0;)
+                if (through >> l & 1u) c = emit[l] + trans[l] * c;
+            mapped[s] = tonemap3(c, exposure);
+        }
+        acc += mapped[s];
+    }
+    return quantize(acc * (1.0f / float(kSamples)), lut);
 }
 
 // Point lights that can reach a surface (lit) or a view ray (scatter) in the tile at (x0, y0), as
@@ -1087,8 +1316,10 @@ TW_NOINLINE u32 resolve_edge_pixel(const ShadeFrame& f, const TriSetup* const* c
 // the tile's samples: shading positions lie inside both. The tests are conservative and carry
 // margins, so a culled light is one every pixel would have skipped (d >= radius, or no part of the
 // view ray inside the reach): the result is bit-identical to looping over all lights.
-void tile_lights(const ShadeFrame& f, const float* const* tile_depth, u32 samples, i32 x0, i32 y0,
-                 PointConsts& pc) {
+// With transparent fragments in the tile (`fragments`), surfaces may also lie anywhere in front of
+// the opaque ones, so the near end of the depth range is the camera.
+void tile_lights(const ShadeFrame& f, const float* const* tile_depth, u32 samples, bool fragments, i32 x0,
+                 i32 y0, PointConsts& pc) {
     const Lighting& L = f.lighting;
     pc.lit_mask = pc.scatter_mask = 0;
     if (L.point_count == 0) return;
@@ -1113,7 +1344,7 @@ void tile_lights(const ShadeFrame& f, const float* const* tile_depth, u32 sample
     std::memcpy(&dnear, &hi, sizeof dnear);
     std::memcpy(&dfar, &lo, sizeof dfar);
     constexpr float kInf = std::numeric_limits<float>::infinity();
-    const float z_min = dnear > 0.0f ? f.near_z / dnear : kInf;
+    const float z_min = fragments ? 0.0f : dnear > 0.0f ? f.near_z / dnear : kInf;
     const float z_max = dfar > 0.0f ? f.near_z / dfar : kInf;
 
     const float sx = f.tan_half_fovy * f.aspect * pc.inv_w, sy = f.tan_half_fovy * pc.inv_h;
@@ -1139,7 +1370,8 @@ void tile_lights(const ShadeFrame& f, const float* const* tile_depth, u32 sample
                    dot(planes[3], c) >= -r;
         };
         const float r = pl.radius * 1.01f + 0.05f;
-        if (dnear > 0.0f && zc + r >= z_min * 0.98f && zc - r <= z_max * 1.02f && in_frustum(r))
+        if ((dnear > 0.0f || fragments) && zc + r >= z_min * 0.98f && zc - r <= z_max * 1.02f &&
+            in_frustum(r))
             pc.lit_mask |= 1u << i;
         if (L.point_scatter > 0.0f) {
             const float rs = pl.radius * L.point_scatter_reach * 1.01f + 0.05f;
@@ -1150,12 +1382,13 @@ void tile_lights(const ShadeFrame& f, const float* const* tile_depth, u32 sample
 
 template <u32 kSamples>
 u32 shade_tile_impl(const ShadeFrame& f, const TriSetup* const* chunk_setups,
-                    const u32* const* tile_visibility, const float* const* tile_depth, u32* color, u32 stride,
-                    i32 tile_x0, i32 tile_y0) {
+                    const u32* const* tile_visibility, const float* const* tile_depth,
+                    const FragmentTile* fragments, u32* color, u32 stride, i32 tile_x0, i32 tile_y0) {
     const u8* lut = srgb_lut().data();
     const float exposure = f.lighting.exposure;
     PointConsts pc = point_consts(f);
-    tile_lights(f, tile_depth, kSamples, tile_x0, tile_y0, pc);
+    tile_lights(f, tile_depth, kSamples, fragments != nullptr, tile_x0, tile_y0, pc);
+    const u8* frag_count = fragments ? fragments->count : nullptr;
 
     const i32 x_end = std::min(tile_x0 + i32(kTileSize), i32(f.width));
     const i32 y_end = std::min(tile_y0 + i32(kTileSize), i32(f.height));
@@ -1171,6 +1404,11 @@ u32 shade_tile_impl(const ShadeFrame& f, const TriSetup* const* chunk_setups,
                 ids[s] = tile_visibility[s][li];
                 uniform &= ids[s] == ids[0];
             }
+            if (frag_count && frag_count[li]) {
+                out_row[px] = resolve_transparent_pixel<kSamples>(f, chunk_setups, pc, ids, *fragments, li,
+                                                                  px, py, lut, shaded);
+                continue;
+            }
             if constexpr (kSamples > 1) {
                 if (!uniform) {
                     out_row[px] = resolve_edge_pixel(f, chunk_setups, pc, ids, px, py, lut, shaded);
@@ -1179,7 +1417,7 @@ u32 shade_tile_impl(const ShadeFrame& f, const TriSetup* const* chunk_setups,
             }
             // Interior pixel (always, without MSAA): one evaluation at the centre.
             const Vec3 c =
-                shade_point(f, chunk_setups, pc, ids[0], float(px) + 0.5f, float(py) + 0.5f, px, py);
+                shade_point<false>(f, chunk_setups, pc, ids[0], float(px) + 0.5f, float(py) + 0.5f, px, py);
             out_row[px] = encode(c, exposure, lut);
             ++shaded;
         }
@@ -1190,12 +1428,13 @@ u32 shade_tile_impl(const ShadeFrame& f, const TriSetup* const* chunk_setups,
 } // namespace
 
 u32 shade_tile(const ShadeFrame& f, const TriSetup* const* chunk_setups, const u32* const* tile_visibility,
-               const float* const* tile_depth, u32 samples, u32* color, u32 stride, i32 tile_x0, i32 tile_y0) {
+               const float* const* tile_depth, u32 samples, const FragmentTile* fragments, u32* color,
+               u32 stride, i32 tile_x0, i32 tile_y0) {
     TW_ASSERT(samples == 1 || samples == kMaxSamples);
-    return samples == 1 ? shade_tile_impl<1>(f, chunk_setups, tile_visibility, tile_depth, color, stride,
-                                             tile_x0, tile_y0)
-                        : shade_tile_impl<kMaxSamples>(f, chunk_setups, tile_visibility, tile_depth, color,
-                                                       stride, tile_x0, tile_y0);
+    return samples == 1 ? shade_tile_impl<1>(f, chunk_setups, tile_visibility, tile_depth, fragments, color,
+                                             stride, tile_x0, tile_y0)
+                        : shade_tile_impl<kMaxSamples>(f, chunk_setups, tile_visibility, tile_depth,
+                                                       fragments, color, stride, tile_x0, tile_y0);
 }
 
 } // namespace tw

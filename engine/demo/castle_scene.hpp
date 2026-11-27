@@ -11,16 +11,18 @@ namespace tw {
 
 // "castle": a medieval castle on a moonlit night. A great hall with bump-mapped ashlar walls,
 // flagstones, a timber roof, a roaring hearth, wall torches, suits of polished plate armour,
-// weapon trophies, banners and long tables; moonlight falls through its tall windows in shafts
-// across the floor. Outside: a cobbled courtyard with a well, a brazier, barrels and a stair to
-// the wall-walk, curtain walls, towers and a gatehouse, a wooded landscape and a starry sky.
-// Three guards patrol (the hall, the courtyard, the wall-walk), each carrying a torch whose light
-// casts moving shadows. The camera flies a closed path from the hall out into the courtyard, up
-// onto the walls and back in.
+// weapon trophies, banners and long tables; moonlight falls through its tall stained-glass
+// windows in shafts across the floor, and the glass glows where moon or torches light it.
+// Outside: a cobbled courtyard with a well, a brazier, barrels and a stair to the wall-walk,
+// curtain walls, towers and a gatehouse, a wooded landscape and a starry sky. Three guards patrol
+// (the hall, the courtyard, the wall-walk), each carrying a torch whose light casts moving
+// shadows. The camera flies a closed path from the hall out into the courtyard, up onto the walls
+// and back in.
 //
 // Lighting: the moon is the key light (cascaded shadows); 16 flickering point lights with cube
-// shadow maps; halos around the flames from Lighting::point_scatter. Masonry, wood, flame and
-// metal detail are procedural in the shading pass (kMasonry, kWood, kFlame, kPolished).
+// shadow maps; halos around the flames from Lighting::point_scatter. Masonry, wood, flame, glass
+// and metal detail are procedural in the shading pass (kMasonry, kWood, kFlame, kGlass, kPolished).
+// Flames blend additively and the windows are transparent (Blend).
 class CastleScene final : public Scene {
 public:
     CastleScene();
@@ -74,6 +76,7 @@ private:
         kMatMail,
         kMatSkin,
         kMatLeather,
+        kMatGlass,
         kMatCount,
     };
     enum Part : u32 {
@@ -113,6 +116,7 @@ private:
         kInstTorchIron,
         kInstCandles,
         kInstSoot,
+        kInstGlass,
         kInstFlame0,
         kInstFire0 = kInstFlame0 + kTorches,
         kInstGuard0 = kInstFire0 + kFireFlames,

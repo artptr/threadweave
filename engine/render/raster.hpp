@@ -82,4 +82,28 @@ void raster_triangle_samples_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i
 // Depth-only variant (shadow maps): depth test GREATER, writes depth only.
 void raster_depth_in_tile(const DepthSetup& t, i32 tile_x0, i32 tile_y0, float* tile_depth);
 
+// Order-independent transparency: per pixel, the kMaxFragments nearest transparent fragments
+// that lie in front of the opaque surface in at least one sample, sorted nearest first by
+// (depth at the pixel centre descending, triangle id ascending). Keeping the k nearest of a set
+// under a total order does not depend on the order fragments arrive in, so the lists are
+// deterministic; fragments beyond the k nearest are dropped (they are the most occluded ones).
+inline constexpr u32 kMaxFragments = 4;
+
+// One tile's fragment lists. Layer l of tile-local pixel i (block-linear, see tile_local_index)
+// is element l * kTilePixels + i of depth, id and mask.
+struct FragmentTile {
+    u8* count;    // [kTilePixels] fragments kept, 0..kMaxFragments
+    float* depth; // [kMaxFragments][kTilePixels] reverse-Z depth at the pixel centre
+    u32* id;      // [kMaxFragments][kTilePixels] triangle id (as in the visibility buffer)
+    u8* mask;     // [kMaxFragments][kTilePixels] bit s: sample s is covered and in front of the
+                  // opaque surface of that sample (never 0 for a kept fragment)
+};
+
+// Rasterizes a transparent triangle into the fragment lists of one tile (count cleared to 0
+// beforehand). Coverage per sample uses the same exact edge functions and depth expression as
+// raster_triangle_samples_in_tile; a sample counts only where the triangle is nearer than
+// `opaque_depth[s]` (the tile's finished opaque depth planes). Depth and visibility are not written.
+void raster_fragments_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, u32 samples,
+                              const float* const* opaque_depth, const FragmentTile& out);
+
 } // namespace tw

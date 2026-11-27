@@ -23,8 +23,10 @@ enum class ShadingModel : u32 {
                // param[2] > 0: leaf clumps of that strength (shading-normal jitter, and light/dark
                // albedo when param[1] > 0 too)
     kMatte,    // base, specular
-    kCrystal,  // base, specular, rim_color * rim; param[0] self-illumination
-    kEmissive, // base * param[0] glow plus a white-hot core of strength param[1]; unlit
+    kCrystal,  // base, specular, rim_color * rim; param[0] self-illumination. Blended (kAlpha), it turns
+               // opaque towards grazing angles and tints what it transmits by base
+    kEmissive, // base * param[0] glow plus a white-hot core of strength param[1]; unlit. Blended, its
+               // opacity falls towards the silhouette (thinner there)
 
     // base = stone, specular; masonry of param[0]-high courses of param[1]-long blocks (a paving
     // grid on top faces), per-block tone and tilt, rain streaks, lichen; moss of colour rim_color
@@ -50,8 +52,28 @@ enum class ShadingModel : u32 {
     // unit across; param[2] > 0 adds planks of that width with dark seams. base, specular.
     kWood,
     // Flickering flame, unlit: rim_color at the edges to base in the core, times param[0], with
-    // rising turbulence (Lighting::time) and a white-hot core of strength param[1].
+    // rising turbulence (Lighting::time) and a white-hot core of strength param[1]. Blended
+    // (Blend::kAdditive) its edges fade out, so the flame has no hard silhouette.
     kFlame,
+    // Glass, transparent only (use Blend::kAlpha): base = transmission tint per channel (1 = clear),
+    // specular scales sharp highlights of the key and point lights; param[0] = reflectance at
+    // normal incidence (Schlick fresnel); it mirrors the sky, or uniform surroundings of radiance
+    // rim_color * rim when rim > 0. param[2] = haze: the fraction of light the glass scatters
+    // instead of passing straight through, so old glass glows when lit from either side.
+    // param[1] > 0: stained glass, diamond quarries of that size (in the plane of the dominant
+    // normal axis) set in dark lead cames, each pane's tint drawn towards a jewel palette by
+    // param[3] (0..1).
+    kGlass,
+};
+
+// How a material's surfaces combine with what lies behind them. Transparent materials (not
+// kOpaque) are rasterized after the opaque surfaces of a tile into per-pixel fragment lists
+// (raster.hpp: FragmentTile) and composited back to front in linear HDR, before the tonemap. They
+// do not write depth, receive no SSAO and cast no shadows unless the instance has a shadow_mesh.
+enum class Blend : u32 {
+    kOpaque,
+    kAlpha,    // over: colour * opacity + behind * (1 - opacity); kGlass transmits per channel
+    kAdditive, // adds colour * opacity (light that emits but does not occlude: flames, glows)
 };
 
 struct MaterialDesc {
@@ -61,7 +83,14 @@ struct MaterialDesc {
     Vec3 rim_color{};
     float rim = 0.0f;
     float param[4] = {};   // model-specific, see ShadingModel
+    Blend blend = Blend::kOpaque;
+    float opacity = 1.0f;   // kAlpha / kAdditive weight (kGlass derives its own transmission)
+    bool two_sided = false; // back faces are drawn too, shaded with the normal facing the eye
 };
+
+constexpr bool is_transparent(const MaterialDesc& m) {
+    return m.blend != Blend::kOpaque;
+}
 
 // Indices into default_materials(), used when Lighting::materials is empty.
 enum Material : u32 {
@@ -260,8 +289,14 @@ inline constexpr u32 make_tri_id(u32 chunk, u32 local) { return (chunk << kTriId
 // depth range is skipped for all its pixels (bit-identical to testing it per pixel). A pixel whose samples all see one triangle is shaded once at its centre;
 // otherwise once per distinct triangle (at the centroid of its samples), and the tonemapped
 // results are averaged by coverage. Returns the number of shading evaluations.
+// `fragments` (nullptr: none in this tile) holds the tile's transparent fragment lists. A pixel
+// with fragments shades its opaque surfaces and each fragment once (at the centroid of the samples
+// it covers), composites per sample back to front in linear HDR (colour = emitted + transmittance
+// * behind), then tonemaps and averages the samples like an edge pixel. Fog and point-light halos
+// are accounted for exactly: a fragment adds the fog and halo in front of it only where it hides
+// the background. Pixels without fragments shade exactly as without transparency.
 u32 shade_tile(const ShadeFrame& frame, const TriSetup* const* chunk_setups,
-               const u32* const* tile_visibility, const float* const* tile_depth, u32 samples, u32* color,
-               u32 stride, i32 tile_x0, i32 tile_y0);
+               const u32* const* tile_visibility, const float* const* tile_depth, u32 samples,
+               const FragmentTile* fragments, u32* color, u32 stride, i32 tile_x0, i32 tile_y0);
 
 } // namespace tw

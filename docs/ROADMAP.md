@@ -40,6 +40,11 @@ presenters, tests (fill rule, clipping, determinism), benchmark, CI.
 - [x] Tiled point-light culling (sub-frustum + depth range per tile, bit-identical)
 - [ ] Shadowed volumetric light: moonlight shafts through windows (ray-march the cascades at
       half resolution, blur like SSAO)
+- [x] Transparency: alpha, additive and glass materials in a per-pixel k-buffer (4 nearest
+      fragments, MSAA coverage per sample), composited back to front in HDR; order-independent
+- [ ] Transparency: coloured shadows through glass (a transmittance map per cascade, multiplied
+      along the light), refraction offsets of what lies behind (screen-space, from the opaque
+      colour of the tile), a cheaper glass shading path when several layers overlap
 
 ## Milestone 4 — demo
 - [ ] Scene/timeline system, camera paths (`Scene` interface + `--scene` exist; no timeline yet)

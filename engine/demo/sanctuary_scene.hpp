@@ -9,7 +9,7 @@ namespace tw {
 
 // "sanctuary": a ruined ring of columns on an island plateau at golden hour. A gold torus knot
 // floats over the altar inside a rotating ring of crystal shards, while six glowing orbs circle
-// it as coloured point lights. Around it: procedural terrain (beaches, grass, rock, snowy
+// it as coloured point lights. Crystals and orbs are semi-transparent (Blend::kAlpha). Around it: procedural terrain (beaches, grass, rock, snowy
 // mountain ring), animated water reflecting the sky, a forest of ~500 trees and crystal clusters,
 // all under height fog with sun in-scattering. About 260k triangles.
 //

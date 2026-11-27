@@ -11,6 +11,7 @@ namespace tw {
 namespace {
 
 constexpr u32 kVertexGrain = 4096;
+constexpr u32 kNoSlot = 0xFFFFFFFFu;
 constexpr u32 kMinTriangleGrain = 512;
 
 // Vertex transform over SoA streams. Plain fixed-shape loop with restrict pointers: the
@@ -84,8 +85,10 @@ void Pipeline::render(std::span<const MeshInstance> instances, const Camera& cam
     const bool shadows = shadow_tiles_ > 0;
     casts_point_shadows_ = point_slots_ > 0;
 
+    const std::span<const MaterialDesc> materials =
+        lighting.materials.empty() ? default_materials() : lighting.materials;
     Stopwatch sw;
-    transform(instances, view_proj, shadow_.cascades > 0);
+    transform(instances, materials, view_proj, shadow_.cascades > 0);
     stats_.transform_ms = sw.elapsed_ms();
 
     if (shadows) {
@@ -120,22 +123,30 @@ void Pipeline::render(std::span<const MeshInstance> instances, const Camera& cam
     stats_.total_ms = total.elapsed_ms();
 }
 
-void Pipeline::transform(std::span<const MeshInstance> instances, const Mat4& view_proj, bool light_space) {
+void Pipeline::transform(std::span<const MeshInstance> instances, std::span<const MaterialDesc> materials,
+                         const Mat4& view_proj, bool light_space) {
     ranges_.clear();
+    any_transparent_ = false;
     u32 vertices = 0, triangles = 0;
-    auto add_range = [&](const Mesh* mesh, u32 instance, bool casts) {
-        ranges_.push_back({vertices, triangles, triangles + mesh->triangle_count(), mesh, instance, casts});
+    auto add_range = [&](const Mesh* mesh, u32 instance, bool casts, bool transparent, bool cull) {
+        ranges_.push_back({vertices, triangles, triangles + mesh->triangle_count(), mesh, instance, casts,
+                           transparent, cull});
         vertices += mesh->vertex_count();
         triangles += mesh->triangle_count();
     };
     for (u32 i = 0; i < instances.size(); ++i) {
         TW_CHECK(instances[i].mesh != nullptr);
-        add_range(instances[i].mesh, i, instances[i].shadow_mesh == nullptr);
+        TW_CHECK(instances[i].material < materials.size());
+        const MaterialDesc& m = materials[instances[i].material];
+        const bool transparent = is_transparent(m);
+        any_transparent_ |= transparent;
+        add_range(instances[i].mesh, i, instances[i].shadow_mesh == nullptr && !transparent, transparent,
+                  !m.two_sided);
     }
     stats_.triangles_in = triangles; // the main view draws only these; proxies follow
     if (light_space || casts_point_shadows_)
         for (u32 i = 0; i < instances.size(); ++i)
-            if (instances[i].shadow_mesh) add_range(instances[i].shadow_mesh, i, true);
+            if (instances[i].shadow_mesh) add_range(instances[i].shadow_mesh, i, true, false, true);
     shadow_triangles_in_ = triangles;
 
     for (AlignedArray<float>* s : {&cx_, &cy_, &cz_, &cw_, &wx_, &wy_, &wz_, &nx_, &ny_, &nz_})
@@ -172,6 +183,8 @@ void Pipeline::setup_and_bin(std::span<const MeshInstance> instances, const View
 
     if (chunk_setups_.size() < chunks_) chunk_setups_.resize(chunks_);
     if (bins_.size() < usize(chunks_) * tiles) bins_.resize(usize(chunks_) * tiles);
+    if (any_transparent_ && transparent_bins_.size() < usize(chunks_) * tiles)
+        transparent_bins_.resize(usize(chunks_) * tiles);
     chunk_ptrs_.resize(chunks_);
 
     jobs_.parallel_for(triangles, grain, [&](u32 chunk, u32 begin, u32 end) {
@@ -179,6 +192,9 @@ void Pipeline::setup_and_bin(std::span<const MeshInstance> instances, const View
         setups.clear();
         std::vector<u32>* bins = &bins_[usize(chunk) * tiles];
         for (u32 t = 0; t < tiles; ++t) bins[t].clear();
+        std::vector<u32>* tbins = any_transparent_ ? &transparent_bins_[usize(chunk) * tiles] : nullptr;
+        if (tbins)
+            for (u32 t = 0; t < tiles; ++t) tbins[t].clear();
 
         // Locate the instance containing `begin`, then walk forward.
         usize inst = 0;
@@ -188,8 +204,10 @@ void Pipeline::setup_and_bin(std::span<const MeshInstance> instances, const View
         for (u32 tri = begin; tri < end; ++tri) {
             while (ranges_[inst].end_triangle <= tri) ++inst;
             const MeshInstance& mi = instances[inst];
-            const u32* idx = mi.mesh->indices.data() + usize(tri - ranges_[inst].first_triangle) * 3;
-            const u32 base = ranges_[inst].first_vertex;
+            const InstanceRange& range = ranges_[inst];
+            const u32* idx = mi.mesh->indices.data() + usize(tri - range.first_triangle) * 3;
+            const u32 base = range.first_vertex;
+            std::vector<u32>* target = range.transparent ? tbins : bins;
 
             ClipVertex v[3];
             for (int k = 0; k < 3; ++k) {
@@ -197,7 +215,7 @@ void Pipeline::setup_and_bin(std::span<const MeshInstance> instances, const View
                 v[k] = {cx_[i], cy_[i], cz_[i], cw_[i], {nx_[i], ny_[i], nz_[i], wx_[i], wy_[i], wz_[i]}};
             }
 
-            const int n = clip_and_setup(v, vp, true, mi.material, clipped);
+            const int n = clip_and_setup(v, vp, range.cull, mi.material, clipped);
             for (int s = 0; s < n; ++s) {
                 const TriSetup& ts = clipped[s];
                 const u32 local = static_cast<u32>(setups.size());
@@ -210,7 +228,7 @@ void Pipeline::setup_and_bin(std::span<const MeshInstance> instances, const View
                         if (!single && !triangle_may_cover(ts, tx * i32(kTileSize), ty * i32(kTileSize),
                                                            i32(kTileSize), vp.sample_margin))
                             continue;
-                        bins[usize(ty) * tiles_x + usize(tx)].push_back(local);
+                        target[usize(ty) * tiles_x + usize(tx)].push_back(local);
                     }
             }
         }
@@ -218,6 +236,32 @@ void Pipeline::setup_and_bin(std::span<const MeshInstance> instances, const View
     });
 
     for (u32 c = 0; c < chunks_; ++c) stats_.triangles_setup += static_cast<u32>(chunk_setups_[c].size());
+    assign_fragment_slots(tiles);
+}
+
+void Pipeline::assign_fragment_slots(u32 tiles) {
+    // Fragment lists only for tiles that have transparent triangles: memory and clearing scale with
+    // the transparent part of the screen, not with the framebuffer.
+    fragment_slot_.resize(tiles);
+    fragment_slots_ = 0;
+    for (u32 t = 0; t < tiles; ++t) {
+        bool any = false;
+        for (u32 c = 0; c < chunks_ && any_transparent_ && !any; ++c)
+            any = !transparent_bins_[usize(c) * tiles + t].empty();
+        fragment_slot_[t] = any ? fragment_slots_++ : kNoSlot;
+    }
+    stats_.transparent_tiles = fragment_slots_;
+    const usize pixels = usize(fragment_slots_) * kTilePixels;
+    frag_count_.resize(pixels);
+    frag_depth_.resize(pixels * kMaxFragments);
+    frag_id_.resize(pixels * kMaxFragments);
+    frag_mask_.resize(pixels * kMaxFragments);
+}
+
+FragmentTile Pipeline::fragment_tile(u32 slot) {
+    const usize p = usize(slot) * kTilePixels;
+    return {frag_count_.data() + p, frag_depth_.data() + p * kMaxFragments,
+            frag_id_.data() + p * kMaxFragments, frag_mask_.data() + p * kMaxFragments};
 }
 
 void Pipeline::fit_shadow_cascades(const ShadowSettings& ss, Vec3 key_dir, const Camera& camera,
@@ -528,8 +572,10 @@ void Pipeline::raster_and_shade(Framebuffer& fb, ShadeFrame& shade, const Camera
     u32* color = fb.color();
     tile_cpu_ms_.resize(usize(tiles) * 3);
     tile_shaded_.resize(tiles);
+    tile_fragments_.resize(tiles);
     double* tile_cpu_ms = tile_cpu_ms_.data();
     u32* tile_shaded = tile_shaded_.data();
+    u32* tile_fragments = tile_fragments_.data();
 
     auto raster_tile = [&](u32 tile) {
         const i32 x0 = i32(tile % tiles_x * kTileSize);
@@ -551,6 +597,21 @@ void Pipeline::raster_and_shade(Framebuffer& fb, ShadeFrame& shade, const Camera
                 raster_triangle_samples_in_tile(setups[local], make_tri_id(c, local), x0, y0, samples, depth,
                                                 vis);
         }
+        // Transparent triangles after all opaque ones: they test against the finished opaque depth
+        // and never write it. Bins in chunk order, though the lists do not depend on it.
+        u32 fragments = 0;
+        if (const u32 slot = fragment_slot_[tile]; slot != kNoSlot) {
+            const FragmentTile ft = fragment_tile(slot);
+            std::fill_n(ft.count, kTilePixels, u8(0));
+            for (u32 c = 0; c < chunks_; ++c) {
+                const TriSetup* setups = chunk_ptrs_[c];
+                for (const u32 local : transparent_bins_[usize(c) * tiles + tile])
+                    raster_fragments_in_tile(setups[local], make_tri_id(c, local), x0, y0, samples, depth,
+                                             ft);
+            }
+            for (u32 i = 0; i < kTilePixels; ++i) fragments += ft.count[i];
+        }
+        tile_fragments[tile] = fragments;
         tile_cpu_ms[usize(tile) * 3] = sw.elapsed_ms();
     };
     auto shade_one = [&](u32 tile) {
@@ -560,9 +621,13 @@ void Pipeline::raster_and_shade(Framebuffer& fb, ShadeFrame& shade, const Camera
             vis[s] = fb.tile_sample_visibility(tile, s);
             depth[s] = fb.tile_sample_depth(tile, s);
         }
+        const u32 slot = fragment_slot_[tile];
+        FragmentTile ft{};
+        if (slot != kNoSlot) ft = fragment_tile(slot);
         Stopwatch sw;
-        tile_shaded[tile] = shade_tile(shade, chunk_ptrs_.data(), vis, depth, samples, color, stride,
-                                       i32(tile % tiles_x * kTileSize), i32(tile / tiles_x * kTileSize));
+        tile_shaded[tile] =
+            shade_tile(shade, chunk_ptrs_.data(), vis, depth, samples, slot != kNoSlot ? &ft : nullptr, color,
+                       stride, i32(tile % tiles_x * kTileSize), i32(tile / tiles_x * kTileSize));
         tile_cpu_ms[usize(tile) * 3 + 1] = sw.elapsed_ms();
     };
 
@@ -624,6 +689,7 @@ void Pipeline::raster_and_shade(Framebuffer& fb, ShadeFrame& shade, const Camera
         stats_.shade_cpu_ms += tile_cpu_ms[usize(t) * 3 + 1];
         stats_.ao_cpu_ms += tile_cpu_ms[usize(t) * 3 + 2];
         stats_.shaded_points += tile_shaded[t];
+        stats_.fragments += tile_fragments[t];
     }
 }
 

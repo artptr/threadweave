@@ -19,6 +19,7 @@ struct MeshInstance {
     const Mesh* mesh = nullptr;
     Mat4 model = Mat4::identity(); // rotation + translation + uniform scale only
     u32 material = kMaterialMetal; // index into Lighting::materials (or default_materials())
+    // A transparent material (MaterialDesc::blend) casts no shadow, unless shadow_mesh is set.
     // Optional lower-detail stand-in that casts this instance's shadows (same transform). Shadow
     // maps rarely resolve fine tessellation, and every caster is set up once per map it touches,
     // so a proxy saves most of the shadow cost of dense meshes. nullptr: `mesh` casts itself.
@@ -45,8 +46,11 @@ struct FrameStats {
     u32 setup_chunks = 0;
     u32 shadow_triangles = 0; // depth setups over all shadow maps
     // Shading evaluations (sky included): one per pixel, plus one per extra distinct triangle in
-    // pixels whose MSAA samples see several. Equals the pixel count without MSAA.
+    // pixels whose MSAA samples see several, plus one per transparent fragment. Equals the pixel
+    // count without MSAA and transparency.
     u32 shaded_points = 0;
+    u32 transparent_tiles = 0; // tiles with transparent triangles binned
+    u32 fragments = 0;         // transparent fragments kept (and shaded) over all pixels
 };
 
 // Sort-middle tiled renderer:
@@ -60,6 +64,9 @@ struct FrameStats {
 //                  is shaded once per distinct triangle among its samples and resolved by coverage.
 //                  With Lighting::ao enabled the tile job splits: raster all tiles, SSAO (two passes
 //                  over tiles at half resolution, they read depth across tile borders), then shade.
+//                  Transparent triangles (MaterialDesc::blend) are binned apart and rasterized after
+//                  the opaque ones of a tile into per-pixel lists of the nearest kMaxFragments
+//                  fragments in front of the opaque surface; shading composites them back to front.
 // When Lighting::shadow enables it, a shadow pass runs between 1 and 2: the same setup/bin and
 // tiled raster, depth only, into one orthographic map per sun cascade and a cube map (six
 // perspective faces) per shadowed point light (see ShadowSettings).
@@ -81,11 +88,16 @@ private:
     struct InstanceRange {
         u32 first_vertex, first_triangle, end_triangle;
         const Mesh* mesh;
-        u32 instance; // index into the submitted instances
-        bool casts;   // rendered into shadow maps (false when a proxy casts instead)
+        u32 instance;     // index into the submitted instances
+        bool casts;       // rendered into shadow maps (false when a proxy casts instead, or transparent)
+        bool transparent; // binned into transparent_bins_
+        bool cull;        // back faces are culled (not two-sided)
     };
 
-    void transform(std::span<const MeshInstance> instances, const Mat4& view_proj, bool light_space);
+    void transform(std::span<const MeshInstance> instances, std::span<const MaterialDesc> materials,
+                   const Mat4& view_proj, bool light_space);
+    void assign_fragment_slots(u32 tiles);
+    FragmentTile fragment_tile(u32 slot);
     void fit_shadow_cascades(const ShadowSettings& settings, Vec3 key_dir, const Camera& camera,
                              float aspect);
     void layout_shadow_maps(const ShadowSettings& settings, const Lighting& lighting);
@@ -110,8 +122,19 @@ private:
     std::vector<std::vector<TriSetup>> chunk_setups_; // [chunk] -> setups
     std::vector<const TriSetup*> chunk_ptrs_;         // [chunk] -> chunk_setups_[chunk].data()
     std::vector<std::vector<u32>> bins_;              // [chunk * tiles + tile] -> local setup indices
-    AlignedArray<double> tile_cpu_ms_;                // [tile * 3 + {0: raster, 1: shade, 2: ao}]
-    AlignedArray<u32> tile_shaded_;                   // [tile] -> shading evaluations
+    // Transparency: bins of transparent triangles (like bins_, used when any_transparent_), and for
+    // each tile that has some, a slot of per-pixel fragment lists (FragmentTile).
+    bool any_transparent_ = false;
+    std::vector<std::vector<u32>> transparent_bins_;
+    std::vector<u32> fragment_slot_; // [tile] -> slot, kNoSlot if the tile has no transparent bins
+    u32 fragment_slots_ = 0;
+    AlignedArray<u8> frag_count_;      // [slot][kTilePixels]
+    AlignedArray<float> frag_depth_;   // [slot][kMaxFragments][kTilePixels]
+    AlignedArray<u32> frag_id_;        // [slot][kMaxFragments][kTilePixels]
+    AlignedArray<u8> frag_mask_;       // [slot][kMaxFragments][kTilePixels]
+    AlignedArray<u32> tile_fragments_; // [tile] -> fragments kept
+    AlignedArray<double> tile_cpu_ms_; // [tile * 3 + {0: raster, 1: shade, 2: ao}]
+    AlignedArray<u32> tile_shaded_;    // [tile] -> shading evaluations
     // SSAO planes, half resolution (see AoFrame).
     AlignedArray<float> ao_raw_, ao_, ao_depth_;
     AoView ao_view_;

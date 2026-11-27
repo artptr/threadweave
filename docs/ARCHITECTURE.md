@@ -19,6 +19,7 @@
                                                     with SSAO: 3 raster ║ AO ║ AO blur ║ 3b shade
                                                                (each ║ a separate parallel_for over tiles)
                                                     with 4x MSAA: 3 rasters 4 sample planes, 3b resolves (3d)
+                                                    transparency: 3 then rasters fragment lists, 3b composites (3e)
 ```
 
 1. **Transform** (`Pipeline::transform`): `parallel_for` over vertices of each instance. Inputs and
@@ -196,6 +197,55 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      rejected (see PERFORMANCE.md). Shading aliasing *inside* a triangle (procedural patterns,
      specular sparkle) is not addressed: MSAA shades once per triangle per pixel.
 
+3e. **Transparency** (`MaterialDesc::blend`: `kAlpha`, `kAdditive`; `ShadingModel::kGlass`).
+   An order-independent k-buffer per pixel, built inside the tile job, so it needs no sorting of
+   triangles and no locks.
+   - **Setup/bin**: instances whose material is transparent are known per instance; their
+     triangles go into a second set of per-(chunk, tile) bins (`transparent_bins_`). Two-sided
+     materials (`MaterialDesc::two_sided`) skip back-face culling and shade with the normal facing
+     the eye. Only tiles with transparent bins get a *slot* of fragment lists, so the memory and the
+     clearing scale with the transparent part of the screen (148 KiB per slot).
+   - **Raster** (`raster_fragments_in_tile`): after all opaque triangles of the tile. Per 8×8 block
+     and sample, the same edge and depth expressions as the opaque kernel produce a coverage mask
+     (`cover_block`, a 64-trip branch-free loop): sample s is set where the triangle covers it and
+     is nearer than the finished opaque depth of that sample. Pixels with a non-zero mask insert
+     (depth at the pixel centre, triangle id, mask) into a list that keeps the `kMaxFragments` = 4
+     nearest, sorted by (depth descending, id ascending). The k largest elements of a set under a
+     total order do not depend on insertion order, so the lists, and the image, do not depend on
+     submission order or threads. Beyond four layers the farthest, most occluded ones are dropped.
+     Transparent triangles never write depth or visibility, so SSAO and light culling see only
+     the opaque surfaces.
+   - **Shade** (`resolve_transparent_pixel`): a pixel with fragments shades its opaque samples
+     once per distinct triangle (as an edge pixel would) and every fragment once at the centroid of
+     the samples it covers. A fragment returns emitted light E and a per-channel transmittance T
+     (`(1 − opacity)` for `kAlpha`, 1 for `kAdditive`, `(1 − fresnel) · tint · (1 − haze)` for
+     glass). Each sample is composited back to front in linear HDR, `c = E' + T · c`, tonemapped and
+     averaged with the others; samples that see the same surface through the same fragments
+     composite once. Pixels without fragments take the unchanged opaque path, so scenes without
+     transparency render bit-identically to before.
+   - **Fog and halos stay exact**: the opaque colour already holds the fog and halo light along the
+     whole ray. A fragment at fog transmittance `fog` with halo light S in front of it contributes
+     `E' = fog · E + (1 − T) · ((1 − fog) · fog_colour + S)`: the fog and halo in front of it are
+     added only in proportion to what it hides. With T = 1 (additive) only `fog · E` is added.
+   - **Light culling**: tiles with fragment lists drop the near bound of their depth range
+     (fragments lie anywhere in front of the opaque surfaces), so point lights still reach glass
+     near the camera; the far bound holds since every fragment is in front of an opaque sample.
+   - **Shadows**: transparent instances cast none (moonlight still falls through the castle's
+     windows) unless the instance has a `shadow_mesh`, which then casts opaque. Coloured shadows
+     are not modelled. Transparent surfaces receive sun and point-light shadows; glass looks up
+     the light's side of the surface, since it is lit through from either side.
+   - `kGlass`: Schlick fresnel reflection of the sky (or uniform surroundings), ^128 highlights
+     of the key and point lights, *haze* that scatters light arriving from either side (old glass
+     glows when lit from behind), and optional leaded stained glass: diamond quarries in the plane
+     of the dominant normal axis, each pane's tint drawn towards a jewel palette, with lead cames
+     whose edges widen to one pixel's footprint with distance before they would alias.
+     Additive `kFlame` fades towards its silhouette, so flames have soft edges. Blended
+     `kEmissive` bodies are thinner at the rim (opacity × (0.3 + 0.7 n·v)); blended `kCrystal`
+     turns opaque towards grazing angles (opacity + (1 − opacity)(1 − n·v)²) and tints what it
+     transmits by its base colour (normalized to its brightest channel), like a coloured gem.
+     Sanctuary's crystals are two-sided, so their far facets show through, and keep casting
+     solid shadows through their own mesh as `shadow_mesh`.
+
 ## Threading model
 
 `JobSystem` is a fork-join pool: N-1 workers + the calling thread. `parallel_for` publishes a batch
@@ -212,6 +262,8 @@ and the caller blocks until all workers have left the batch. It is deliberately 
   framebuffer depth.
 - With 4x MSAA, three extra depth planes and three extra visibility planes (samples 1–3) of the same
   size and layout: 22.5 MiB at 1280×720.
+- Transparent fragment lists (count, then 4 layers of depth, id and sample mask) take 148 KiB per
+  tile that has transparent triangles binned, allocated only for those tiles.
 - SSAO planes (raw AO, filtered AO, view depth) are half resolution, linear rows of
   `stride / 2` floats, 1.4 MiB each at 1280×720.
 - Colour is linear (row `stride`) for presentation. Depth and visibility are **tiled block-linear**:

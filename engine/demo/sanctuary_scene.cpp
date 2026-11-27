@@ -202,6 +202,17 @@ SanctuaryScene::SanctuaryScene()
     materials_[kMatGold] = {SM::kMetal, {0.95f, 0.66f, 0.26f}, 1.4f, {1.0f, 0.75f, 0.45f}, 0.5f, {}};
     for (u32 i = 0; i < kOrbs; ++i)
         materials_[kMatOrb0 + i] = {SM::kEmissive, kOrbColors[i], 0.0f, {}, 0.0f, {3.0f, 1.2f, 0.0f, 0.0f}};
+    // Semi-transparent crystal and orbs. Crystals are two-sided, so their far facets show through
+    // the near ones and tint what lies behind them; orbs are glowing glass, densest at the centre.
+    for (const u32 i : {u32(kMatCrystalViolet), u32(kMatCrystalCyan)}) {
+        materials_[i].blend = Blend::kAlpha;
+        materials_[i].opacity = 0.45f;
+        materials_[i].two_sided = true;
+    }
+    for (u32 i = 0; i < kOrbs; ++i) {
+        materials_[kMatOrb0 + i].blend = Blend::kAlpha;
+        materials_[kMatOrb0 + i].opacity = 0.6f;
+    }
 
     instances_[kInstTerrain] = {&terrain_, Mat4::identity(), kMatTerrain};
     instances_[kInstWater] = {&water_, Mat4::identity(), kMatWater};
@@ -209,10 +220,11 @@ SanctuaryScene::SanctuaryScene()
     instances_[kInstStone] = {&stone_, Mat4::identity(), kMatStone};
     instances_[kInstFoliage] = {&foliage_, Mat4::identity(), kMatFoliage};
     instances_[kInstBark] = {&bark_, Mat4::identity(), kMatBark};
-    instances_[kInstCrystalViolet] = {&crystal_violet_, Mat4::identity(), kMatCrystalViolet};
-    instances_[kInstCrystalCyan] = {&crystal_cyan_, Mat4::identity(), kMatCrystalCyan};
+    // Crystals still cast (solid) shadows through their own mesh; the orbs cast none.
+    instances_[kInstCrystalViolet] = {&crystal_violet_, Mat4::identity(), kMatCrystalViolet, &crystal_violet_};
+    instances_[kInstCrystalCyan] = {&crystal_cyan_, Mat4::identity(), kMatCrystalCyan, &crystal_cyan_};
     instances_[kInstKnot] = {&knot_, Mat4::identity(), kMatGold, &knot_shadow_};
-    instances_[kInstShards] = {&shards_, Mat4::identity(), kMatCrystalCyan};
+    instances_[kInstShards] = {&shards_, Mat4::identity(), kMatCrystalCyan, &shards_};
     for (u32 i = 0; i < kOrbs; ++i) instances_[kInstOrb0 + i] = {&orb_, Mat4::identity(), kMatOrb0 + i};
 
     lighting_.key_dir = {-0.80f, 0.30f, -0.30f};

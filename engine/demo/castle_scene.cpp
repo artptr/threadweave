@@ -91,6 +91,27 @@ struct Opening {
     float sill, spring, apex; // bottom, springing of the arch, crown (apex - spring == hw: round)
 };
 
+// Two-centred arch of an opening, from its left springing over the crown to its right one.
+constexpr int kArchHalf = 8;
+constexpr int kArchPts = 2 * kArchHalf + 1;
+void arch_outline(const Opening& o, float (&au)[kArchPts], float (&av)[kArchPts]) {
+    const float l = o.c - o.hw;
+    const float rise = o.apex - o.spring;
+    const float R = (o.hw * o.hw + rise * rise) / (2.0f * o.hw); // two-centred arch radius
+    const float th_apex = std::acos(std::clamp((o.hw - R) / R, -1.0f, 1.0f));
+    for (int k = 0; k <= kArchHalf; ++k) {
+        const float th = kPi + (th_apex - kPi) * float(k) / float(kArchHalf);
+        au[k] = l + R + R * std::cos(th);
+        av[k] = o.spring + R * std::sin(th);
+    }
+    for (int k = kArchHalf + 1; k < kArchPts; ++k) {
+        au[k] = 2.0f * o.c - au[kArchPts - 1 - k];
+        av[k] = av[kArchPts - 1 - k];
+    }
+    au[kArchHalf] = o.c;
+    av[kArchHalf] = o.apex;
+}
+
 // Wall along x (axis 0: faces +-z, thickness z in [t0, t1]) or along z (axis 1: faces +-x,
 // thickness x in [t0, t1]), from u0 to u1 and y0 to y1, pierced by arched openings sorted by c.
 // Piers, sills and the wall above are boxes; the spandrels around each arch are fanned from
@@ -112,23 +133,10 @@ void add_wall(Mesh& m, int axis, float u0, float u1, float t0, float t1, float y
         slab(l, r, y0, o.sill);
         slab(l, r, o.apex, y1);
         cur = r;
-        constexpr int kHalf = 8;
-        constexpr int kPts = 2 * kHalf + 1;
-        const float rise = o.apex - o.spring;
-        const float R = (o.hw * o.hw + rise * rise) / (2.0f * o.hw); // two-centred arch radius
-        const float th_apex = std::acos(std::clamp((o.hw - R) / R, -1.0f, 1.0f));
+        constexpr int kHalf = kArchHalf;
+        constexpr int kPts = kArchPts;
         float au[kPts], av[kPts];
-        for (int k = 0; k <= kHalf; ++k) {
-            const float th = kPi + (th_apex - kPi) * float(k) / float(kHalf);
-            au[k] = l + R + R * std::cos(th);
-            av[k] = o.spring + R * std::sin(th);
-        }
-        for (int k = kHalf + 1; k < kPts; ++k) {
-            au[k] = 2.0f * o.c - au[kPts - 1 - k];
-            av[k] = av[kPts - 1 - k];
-        }
-        au[kHalf] = o.c;
-        av[kHalf] = o.apex;
+        arch_outline(o, au, av);
         for (int k = 0; k + 1 < kPts; ++k) {
             const float cu = k < kHalf ? l : r; // fan corner
             for (const float t : {t0, t1}) {
@@ -141,6 +149,19 @@ void add_wall(Mesh& m, int axis, float u0, float u1, float t0, float t1, float y
         }
     }
     slab(cur, u1, y0, y1);
+}
+
+// Glass filling an opening of a wall made by add_wall (same axis), in the plane at thickness t:
+// a fan over the opening's outline (convex: a rectangle under a pointed arch).
+void add_window_glass(Mesh& m, int axis, float t, const Opening& o) {
+    auto P = [&](float u, float y) { return axis == 0 ? Vec3{u, y, t} : Vec3{t, y, u}; };
+    const Vec3 out = axis == 0 ? Vec3{0, 0, 1} : Vec3{1, 0, 0};
+    float au[kArchPts], av[kArchPts];
+    arch_outline(o, au, av);
+    std::vector<Vec3> ring = {P(o.c - o.hw, o.sill), P(o.c + o.hw, o.sill)};
+    for (int k = kArchPts; k-- > 0;) ring.push_back(P(au[k], av[k]));
+    const Vec3 centre = P(o.c, 0.5f * (o.sill + o.spring));
+    for (usize k = 0; k < ring.size(); ++k) add_tri(m, centre, ring[k], ring[(k + 1) % ring.size()], out);
 }
 
 // Parapet with merlons on a wall top, along axis 0 (x) or 1 (z) from u0 to u1, across t0..t1.
@@ -609,18 +630,25 @@ CastleScene::CastleScene() {
     // --- Great hall -------------------------------------------------------------------------------
     box(floor, {-kHallX, -0.4f, kHallN}, {kHallX, 0.0f, kHallS});
     // South wall: door and four tall pointed windows facing the courtyard (and the moon).
+    constexpr Opening kSouth[4] = {{-10.5f, 0.8f, 3.0f, 6.0f, 7.4f},
+                                   {-5.0f, 0.8f, 3.0f, 6.0f, 7.4f},
+                                   {5.0f, 0.8f, 3.0f, 6.0f, 7.4f},
+                                   {10.5f, 0.8f, 3.0f, 6.0f, 7.4f}};
     add_wall(wall, 0, -kOuterX, kOuterX, kHallS, kHallOuterS, kFoot, kWallH,
-             {{-10.5f, 0.8f, 3.0f, 6.0f, 7.4f},
-              {-5.0f, 0.8f, 3.0f, 6.0f, 7.4f},
-              {0.0f, 1.5f, 0.0f, 3.3f, 5.0f},
-              {5.0f, 0.8f, 3.0f, 6.0f, 7.4f},
-              {10.5f, 0.8f, 3.0f, 6.0f, 7.4f}});
+             {kSouth[0], kSouth[1], {0.0f, 1.5f, 0.0f, 3.3f, 5.0f}, kSouth[2], kSouth[3]});
     // North wall: two high lancets.
-    add_wall(wall, 0, -kOuterX, kOuterX, kHallOuterN, kHallN, kFoot, kWallH,
-             {{-10.5f, 0.45f, 6.2f, 7.6f, 8.6f}, {10.5f, 0.45f, 6.2f, 7.6f, 8.6f}});
+    constexpr Opening kNorth[2] = {{-10.5f, 0.45f, 6.2f, 7.6f, 8.6f}, {10.5f, 0.45f, 6.2f, 7.6f, 8.6f}};
+    add_wall(wall, 0, -kOuterX, kOuterX, kHallOuterN, kHallN, kFoot, kWallH, {kNorth[0], kNorth[1]});
     // End walls; a tall window behind the dais.
+    constexpr Opening kDais{kHallMidZ, 1.2f, 4.6f, 7.8f, 9.4f};
     add_wall(wall, 1, kHallN, kHallS, -kOuterX, -kHallX, kFoot, kWallH);
-    add_wall(wall, 1, kHallN, kHallS, kHallX, kOuterX, kFoot, kWallH, {{kHallMidZ, 1.2f, 4.6f, 7.8f, 9.4f}});
+    add_wall(wall, 1, kHallN, kHallS, kHallX, kOuterX, kFoot, kWallH, {kDais});
+    // Stained glass in every window, set in the middle of the wall. It is transparent, so the
+    // moonlight still falls through in shafts (glass casts no shadow).
+    Mesh& glass = static_[kInstGlass];
+    for (const Opening& o : kSouth) add_window_glass(glass, 0, 0.5f * (kHallS + kHallOuterS), o);
+    for (const Opening& o : kNorth) add_window_glass(glass, 0, 0.5f * (kHallN + kHallOuterN), o);
+    add_window_glass(glass, 1, 0.5f * (kHallX + kOuterX), kDais);
     // Gables and the wedges that carry the roof over the long walls.
     const float pitch = (kRidgeY - kWallH) / (kHallMidZ - kHallOuterN); // rise per unit run
     const float roof_at_inner = kWallH + pitch * (kHallS - kHallOuterS) * -1.0f;
@@ -1034,12 +1062,20 @@ CastleScene::CastleScene() {
     materials_[kMatMail] = {SM::kMetal, {0.22f, 0.22f, 0.24f}, 1.2f, {0.3f, 0.28f, 0.26f}, 0.3f, {}};
     materials_[kMatSkin] = {SM::kMatte, {0.55f, 0.36f, 0.26f}, 0.08f, {}, 0.0f, {}};
     materials_[kMatLeather] = {SM::kMatte, {0.12f, 0.075f, 0.045f}, 0.15f, {}, 0.0f, {}};
+    // Leaded stained glass: jewel-toned quarries, hazy enough to glow where moon or torches light
+    // it from either side; reflects the night sky.
+    materials_[kMatGlass] = {SM::kGlass, {0.86f, 0.9f, 0.84f}, 3.0f, {}, 0.0f, {0.05f, 0.3f, 0.4f, 0.85f}};
+    materials_[kMatGlass].blend = Blend::kAlpha;
+    materials_[kMatGlass].two_sided = true; // seen from the hall and from the courtyard
+    // Flames add their light to what is behind them, with soft edges.
+    for (const u32 i : {u32(kMatFlame), u32(kMatCandle)}) materials_[i].blend = Blend::kAdditive;
 
     // --- Instances ----------------------------------------------------------------------------
     const u32 static_mat[kInstFlame0] = {
-        kMatWall,  kMatFloor, kMatCobble, kMatRoof,  kMatTerrain, kMatFoliage, kMatBark,   kMatWoodX,
-        kMatWoodY, kMatWoodZ, kMatPlanks, kMatIron,  kMatSteel,   kMatGold,    kMatCloth,  kMatClothGold,
-        kMatPaint, kMatWax,   kMatEmber,  kMatWater, kMatWoodY,   kMatIron,    kMatCandle, kMatSoot,
+        kMatWall,  kMatFloor,     kMatCobble, kMatRoof,   kMatTerrain, kMatFoliage, kMatBark,
+        kMatWoodX, kMatWoodY,     kMatWoodZ,  kMatPlanks, kMatIron,    kMatSteel,   kMatGold,
+        kMatCloth, kMatClothGold, kMatPaint,  kMatWax,    kMatEmber,   kMatWater,   kMatWoodY,
+        kMatIron,  kMatCandle,    kMatSoot,   kMatGlass,
     };
     for (u32 i = 0; i < kInstFlame0; ++i) instances_[i] = {&static_[i], Mat4::identity(), static_mat[i]};
     instances_[kInstTerrain].shadow_mesh = &terrain_shadow_;
