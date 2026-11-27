@@ -21,7 +21,10 @@ enum class ShadingModel : u32 {
                // param[0] > 0: sunlight shining through backlit leaves (translucency);
                // param[1] > 0: blotches tinted towards rim_color by that much;
                // param[2] > 0: leaf clumps of that strength (shading-normal jitter, and light/dark
-               // albedo when param[1] > 0 too)
+               // albedo when param[1] > 0 too);
+               // param[3] > 0: thin leaves (two-sided blades): key light falling on the far side
+               // passes through the blade, tinted yellow-green, by that much. Their shadow lookup
+               // is on the side the light comes from.
     kMatte,    // base, specular
     kCrystal,  // base, specular, rim_color * rim; param[0] self-illumination. Blended (kAlpha), it turns
                // opaque towards grazing angles and tints what it transmits by base
@@ -64,6 +67,15 @@ enum class ShadingModel : u32 {
     // normal axis) set in dark lead cames, each pane's tint drawn towards a jewel palette by
     // param[3] (0..1).
     kGlass,
+    // Bark: plates parted by narrow furrows (ridged noise stretched along y: trunks rise) that tilt
+    // the shading normal by relief depth param[1]; param[0] furrows per unit across. base = bark,
+    // specular; moss of colour rim_color over a fraction rim, on the damp side (upward, towards -z)
+    // and near the ground; param[2] pale lichen patches.
+    kBark,
+    // Meadow: grass tinted by base in patches of lush and dry, flecked with wildflowers near the
+    // eye (param[3] amount); leaf litter and bare soil under a tree within param[0] of
+    // (param[1], param[2]) in x, z. specular.
+    kMeadow,
 };
 
 // How a material's surfaces combine with what lies behind them. Transparent materials (not

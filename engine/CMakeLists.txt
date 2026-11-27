@@ -13,6 +13,8 @@ add_library(threadweave STATIC
     demo/jungle_scene.cpp
     demo/sanctuary_scene.cpp
     demo/scene.cpp
+    demo/tree_gen.cpp
+    demo/tree_scene.cpp
 )
 add_library(tw::engine ALIAS threadweave)
 

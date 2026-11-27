@@ -29,6 +29,14 @@ Demo scenes (`--scene NAME`):
   casts moving shadows, and the camera flies a 96-second loop from the hall out over the courtyard
   and back. 16 shadow-casting point lights with glowing halos in the smoky air. About 235k
   triangles, ~25 fps at 1280×720 on the same laptop (~29 fps with `--msaa 1`).
+- `tree`: a lone old oak on a meadow knoll in late-afternoon sun, grown procedurally at startup.
+  Its branches come from space colonization (shoots grow towards attraction points that fill the
+  crown, so limbs fork, compete for room and thin out inside the crown), with pipe-model radii
+  tapering from a flared, buttressed trunk with surface roots down to twigs. ~68k individual folded
+  leaves sit in clusters at the twig tips, are lit through from behind, and cast dappled shadows;
+  the large limbs sway in a gusting breeze. Bump-mapped bark with moss and lichen, a meadow with
+  wildflowers, and smaller trees from the same generator on the hills. About 0.8M triangles,
+  ~22 fps at 1280×720 on the same laptop.
 - `knot`: the milestone-1 scene, a 148k-triangle torus knot casting a shadow on a fogged checker
   ground, ~76 fps (~99 fps with `--msaa 1`).
   `tw_bench` uses it by default so numbers stay comparable (see [docs/PERFORMANCE.md](docs/PERFORMANCE.md)).

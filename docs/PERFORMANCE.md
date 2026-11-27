@@ -441,3 +441,35 @@ before → after (frame ms / shade cpu ms):
 \* a system hiccup during that run. Net: within run-to-run noise (±5%); castle and jungle lean a
 few percent faster, nothing regressed. Raster CPU unchanged (the 64-trip block kernels are
 untouched).
+
+### 2026-11-27 — `tree` scene; procedural tree generator, bark and meadow shading, thin leaves
+
+New scene `tree` (see README) and generator `demo/tree_gen.*`: space-colonization skeleton
+(attraction points in a lobed crown envelope with gaps, nearest-node search through a uniform grid,
+only newly grown nodes re-tested per round), pipe-model radii, chains meshed as generalized
+cylinders with parallel-transport frames, individual leaf blades (4 triangles, single-sided,
+two-sided material) with a 1-triangle, both-windings shadow proxy each. The hero oak has ~15k
+nodes, ~2.9k tips and ~68k leaves and grows in well under a second, single-threaded. Its 15
+largest limbs are separate instances that sway about where they leave the trunk.
+Engine additions, all opt-in: `ShadingModel::kBark`, `kMeadow`, and `kFoliage` `param[3]`
+(light transmitted through thin blades, shadow looked up on the lit side). The transmission term
+is added in `shade_point` after `shade_leaves` returns rather than inside it: with
+`-ffp-contract=fast` the extra code in `shade_leaves` changed FMA fusion and one jungle pixel by
+one LSB. Last-frame hashes at t = 50 s are unchanged against the previous commit for sanctuary
+(9927e2f404dc46bd), knot (a24fda43217851f6), jungle (43894e399e6a14c4) and castle
+(8baff585dd3daf7c).
+
+Sanctuary, 10 threads, 150 frames after 20 warmup, 4x MSAA (before = previous commit; machine
+under load from other jobs): 24.92 → 24.26 ms, shade cpu 131.57 → 130.00 ms. Within noise.
+
+Tree (~801k triangles submitted, ~406k rasterized, ~273k shadow setups for 4 cascades), same
+settings:
+
+| threads | frame ms | xform | shadow | setup | raster+shade | ao   | rast cpu | shade cpu | shade/px | fps  |
+|--------:|---------:|------:|-------:|------:|-------------:|-----:|---------:|----------:|---------:|-----:|
+| 1       | 287.99   | 5.83  | 33.92  | 30.96 | 217.28       | 9.40 | 61.20    | 146.64    | 1.436    | 3.5  |
+| 10      | 46.00    | 4.86  | 6.29   | 6.09  | 28.75        | 1.36 | 77.27    | 183.32    | 1.436    | 21.7 |
+
+Raster cpu is a larger share than in the other scenes: most leaf blades cover a few pixels, so
+each costs a setup and a small-triangle raster for little shading. Leaf shadow proxies were cut
+from 4 to 2 triangles per leaf during tuning (shadow ≈ 15 → 7 ms at 10 threads, single frames).

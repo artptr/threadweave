@@ -51,7 +51,11 @@ presenters, tests (fill rule, clipping, determinism), benchmark, CI.
 - [x] Larger scenes: `sanctuary` (procedural terrain, water, forest, ruins, point lights, ~244k triangles),
       `jungle` (lost city in a rainforest: procedural masonry and foliage materials, clouds, ~0.9M triangles),
       `castle` (moonlit castle: great hall, 16 shadowed torch lights, patrolling guards, a camera
-      path through hall and courtyard, ~235k triangles)
+      path through hall and courtyard, ~235k triangles),
+      `tree` (a procedurally grown oak: space colonization, pipe-model radii, ~68k individual
+      leaves, limbs swaying in the wind)
+- [ ] `tree` cost: rasterizing ~70k tiny leaf blades dominates (most cover a few pixels); a
+      per-limb leaf LOD (fewer, larger blades with distance) and per-group culling would help
 - [ ] `jungle` cost: per-cluster culling for the merged foliage (most of its 0.9M triangles are
       off-screen or behind the canopy), cheaper leaf shading (6 noise lookups per pixel), shadow
       proxies for palm fronds

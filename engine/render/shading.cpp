@@ -684,6 +684,76 @@ TW_NOINLINE Shaded shade_masonry(const MaterialDesc& m, const Surface& s) {
     return {c, albedo, nb, spec_k};
 }
 
+// Bark (ShadingModel::kBark): plates and furrows from ridged value noise stretched along y,
+// bumping the shading normal (finite differences); moss on the damp side, lichen patches.
+TW_NOINLINE Shaded shade_bark(const MaterialDesc& m, const Surface& s) {
+    const Vec3 pos = s.pos, n = s.n;
+    const float fade = 1.0f - smoothstep(6.0f, 26.0f, s.dist);   // relief
+    const float tfade = 1.0f - smoothstep(18.0f, 70.0f, s.dist); // fine tone
+    const float f = m.param[0];
+    auto plates = [f](Vec3 p) {
+        const Vec3 q{p.x * f, p.y * (0.16f * f), p.z * f};
+        const float a = value_noise3(q);
+        const float b = value_noise3(q * 2.7f + Vec3{4.1f, 1.7f, 9.3f});
+        return 0.78f * smoothstep(0.0f, 0.55f, std::fabs(2.0f * a - 1.0f)) + 0.22f * b;
+    };
+    const float h = plates(pos);
+    Vec3 nb = n;
+    if (fade > 0.0f) {
+        const float e = 0.2f / f;
+        const Vec3 g = Vec3{plates(pos + Vec3{e, 0, 0}) - h, plates(pos + Vec3{0, e, 0}) - h,
+                            plates(pos + Vec3{0, 0, e}) - h} *
+                       (1.0f / e);
+        nb = normalize(n - (g - n * dot(n, g)) * (m.param[1] * fade));
+    }
+    const float hf = 1.0f + (h - 1.0f) * tfade; // relief as seen at this distance
+    const float big = value_noise3(pos * 0.7f);
+    Vec3 albedo = m.base * ((0.5f + 0.62f * hf) * (0.82f + 0.36f * big));
+    // Moss: upward and -z facing bark, low on the trunk and down in the furrows.
+    const float fine = value_noise3(pos * 2.1f + Vec3{2.3f, 0.0f, 7.1f});
+    const float damp = 0.5f * value_noise3(pos * 0.9f) + 0.25f * fine + 0.22f * n.y - 0.2f * n.z +
+                       0.3f * (1.0f - smoothstep(0.0f, 2.0f, pos.y)) + 0.12f * (1.0f - hf);
+    const float thr = 1.0f - m.rim;
+    const float moss = m.rim > 0.0f ? smoothstep(thr - 0.08f, thr + 0.08f, damp) : 0.0f;
+    albedo = lerp(albedo, m.rim_color * (0.7f + 0.6f * fine), moss);
+    const float lichen = m.param[2] * smoothstep(0.7f, 0.8f, value_noise3(pos * 3.3f + Vec3{9.0f, 3.0f, 1.0f}));
+    albedo = lerp(albedo, Vec3{0.40f, 0.44f, 0.36f}, lichen * (1.0f - moss));
+    const float ndl = dot(n, s.key_dir) > 0.0f ? max0(dot(nb, s.key_dir)) : 0.0f;
+    const float spec_b = pow64(max0(dot(nb, normalize(s.key_dir + s.v))));
+    const float cavity = 0.5f + 0.5f * hf;
+    const float spec_k = m.specular * hf * (1.0f - moss);
+    const Vec3 c = albedo * (s.ambient * cavity + s.key * ndl + s.fill * cavity) + s.key * (spec_k * spec_b);
+    return {c, albedo, nb, spec_k};
+}
+
+// Meadow grass (ShadingModel::kMeadow): lush and dry patches at several scales, wildflowers near
+// the eye, leaf litter under the tree.
+TW_NOINLINE Shaded shade_meadow(const MaterialDesc& m, const Surface& s) {
+    const Vec3 pos = s.pos, n = s.n;
+    const float fade = 1.0f - smoothstep(25.0f, 90.0f, s.dist);
+    const float big = value_noise3(pos * 0.035f);
+    const float mid = value_noise3(pos * 0.31f + Vec3{3.7f, 0.0f, 1.1f});
+    const float fine = 0.5f + (value_noise3(pos * 2.9f) - 0.5f) * fade;
+    Vec3 a = lerp(Vec3{0.05f, 0.095f, 0.022f}, Vec3{0.14f, 0.19f, 0.05f}, 0.45f * mid + 0.3f * big + 0.25f * fine);
+    a = lerp(a, Vec3{0.27f, 0.24f, 0.10f}, 0.65f * smoothstep(0.55f, 0.85f, big + 0.25f * mid)); // dry grass
+    a = lerp(a, a * Vec3{0.8f, 0.72f, 0.6f}, 1.0f - smoothstep(0.75f, 0.9f, n.y));               // banks
+    // Under the tree: trampled, shaded grass and last year's leaves.
+    const float dx = pos.x - m.param[1], dz = pos.z - m.param[2];
+    const float r = std::sqrt(dx * dx + dz * dz) + 1.8f * (mid - 0.5f);
+    const float litter = 1.0f - smoothstep(0.25f * m.param[0], m.param[0], r);
+    a = lerp(a, lerp(Vec3{0.13f, 0.09f, 0.045f}, Vec3{0.07f, 0.1f, 0.03f}, fine), 0.7f * litter);
+    // Wildflowers: white and yellow specks.
+    const float ffade = m.param[3] * (1.0f - smoothstep(6.0f, 22.0f, s.dist)) * (1.0f - litter);
+    if (ffade > 0.0f) {
+        const float f = smoothstep(0.86f, 0.9f, value_noise3(pos * 13.0f)) * ffade;
+        const Vec3 petal = value_noise3(pos * 0.6f + Vec3{9.0f, 0.0f, 0.0f}) > 0.5f ? Vec3{0.75f, 0.72f, 0.62f}
+                                                                               : Vec3{0.7f, 0.55f, 0.08f};
+        a = lerp(a, petal, f);
+    }
+    const Vec3 albedo = a * m.base;
+    return {albedo * s.light + s.key * (m.specular * s.spec), albedo, n, m.specular};
+}
+
 // Wood grain along a world axis (ShadingModel::kWood), optionally in planks.
 TW_NOINLINE Shaded shade_wood(const MaterialDesc& m, const Surface& s) {
     const Vec3 pos = s.pos, n = s.n;
@@ -930,11 +1000,13 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
 
     // Key light after shadowing. The lookup is skipped where the key light cannot contribute
     // anyway: faces turned away from it (foliage's wrapped diffuse reaches a bit further),
-    // emissive surfaces. Water shades with its own wave normal, so it always looks up. Glass is
-    // lit from both sides: it looks up on the side the light comes from.
+    // emissive surfaces. Water shades with its own wave normal, so it always looks up. Glass and
+    // thin leaves are lit from both sides: they look up on the side the light comes from.
     float sun = 1.0f;
     const float sun_from = m.model == ShadingModel::kFoliage ? -0.4f : 0.0f;
-    const Vec3 sun_n = m.model == ShadingModel::kGlass && dot(n, key_dir) < 0.0f ? -n : n;
+    const bool lit_through =
+        m.model == ShadingModel::kGlass || (m.model == ShadingModel::kFoliage && m.param[3] > 0.0f);
+    const Vec3 sun_n = lit_through && dot(n, key_dir) < 0.0f ? -n : n;
     if (f.shadow.cascades != 0 && m.model != ShadingModel::kEmissive && m.model != ShadingModel::kFlame &&
         (dot(sun_n, key_dir) > sun_from || m.model == ShadingModel::kWater))
         sun = sun_visibility(f.shadow, pos, sun_n);
@@ -1044,10 +1116,15 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
         break;
     }
     case ShadingModel::kFoliage: {
-        if (m.param[0] > 0.0f || m.param[1] > 0.0f || m.param[2] > 0.0f) {
+        if (m.param[0] > 0.0f || m.param[1] > 0.0f || m.param[2] > 0.0f || m.param[3] > 0.0f) {
             const Shaded r = shade_leaves(m, pc, surf);
             c = r.c;
             albedo = r.albedo;
+            if (m.param[3] > 0.0f) {
+                // Thin blades: light falling on the far side passes through, diffused and tinted
+                // towards yellow-green (`key` was looked up on that side).
+                c += key * albedo * Vec3{1.3f, 1.5f, 0.45f} * (m.param[3] * max0(-dot(n, key_dir)));
+            }
             break;
         }
         const float var = std::sin(pos.x * 1.7f + pos.z * 1.3f) * std::sin(pos.z * 0.9f - pos.x * 0.4f);
@@ -1059,11 +1136,15 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     case ShadingModel::kMossyStone:
     case ShadingModel::kJungleGround:
     case ShadingModel::kMasonry:
-    case ShadingModel::kWood: {
+    case ShadingModel::kWood:
+    case ShadingModel::kBark:
+    case ShadingModel::kMeadow: {
         const Shaded r = m.model == ShadingModel::kMossyStone     ? shade_mossy_stone(m, surf)
                          : m.model == ShadingModel::kJungleGround ? shade_jungle_ground(m, surf)
                          : m.model == ShadingModel::kMasonry      ? shade_masonry(m, surf)
-                                                                  : shade_wood(m, surf);
+                         : m.model == ShadingModel::kWood         ? shade_wood(m, surf)
+                         : m.model == ShadingModel::kBark         ? shade_bark(m, surf)
+                                                                  : shade_meadow(m, surf);
         c = r.c;
         albedo = r.albedo;
         pl_normal = r.normal;

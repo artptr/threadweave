@@ -4,6 +4,7 @@
 #include "demo/demo_scene.hpp"
 #include "demo/jungle_scene.hpp"
 #include "demo/sanctuary_scene.hpp"
+#include "demo/tree_scene.hpp"
 
 namespace tw {
 
@@ -12,6 +13,7 @@ std::unique_ptr<Scene> make_scene(std::string_view name) {
     if (name == "knot") return std::make_unique<DemoScene>();
     if (name == "jungle") return std::make_unique<JungleScene>();
     if (name == "castle") return std::make_unique<CastleScene>();
+    if (name == "tree") return std::make_unique<TreeScene>();
     return nullptr;
 }
 
