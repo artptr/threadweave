@@ -103,6 +103,19 @@ inline u32 cube_face_of(Vec3 d) {
     return d.z >= 0.0f ? 4u : 5u;
 }
 
+// Screen-space ambient occlusion from the depth plane, after rasterization and before shading.
+// Computed at half resolution (one texel per 2x2 pixels), filtered with a depth-aware blur and
+// upsampled depth-aware while shading. It scales the hemispheric ambient and the fill light (the
+// light that stands in for indirect bounce); direct key and point lights are shadowed instead.
+struct AoSettings {
+    float radius = 0.0f;    // world-space reach of occluders; 0 disables AO
+    float intensity = 1.5f; // darkening per unit of mean occlusion
+    float bias = 0.1f;      // cosine above the tangent plane below which neighbours don't occlude
+    // Cap on the sampling disc, as a fraction of the frame height. Near the camera the world
+    // radius would cover much of the screen: thrashes the cache and reads off-screen.
+    float max_screen_radius = 0.06f;
+};
+
 struct Lighting {
     Vec3 key_dir{0.4f, 0.8f, 0.35f}; // towards the light, normalized by the pipeline
     Vec3 key_color{1.6f, 1.45f, 1.25f};
@@ -123,6 +136,7 @@ struct Lighting {
     u32 point_count = 0;
 
     ShadowSettings shadow;
+    AoSettings ao;
 
     // Material table indexed by MeshInstance::material. Empty -> default_materials().
     // The scene owns the storage; it must outlive the render call.
@@ -156,6 +170,17 @@ struct ShadowFrame {
     const float* point_depth[kMaxPointLights] = {}; // 6 faces * res^2, tiled; nullptr: unshadowed
 };
 
+// Filtered ambient occlusion as the shading pass reads it: half resolution, linear rows of
+// `stride` floats; texel (hx, hy) belongs to pixel (2 hx, 2 hy). view_depth is the distance along
+// the view axis per texel (kAoSky for background), used to keep upsampling from bleeding across
+// depth edges.
+inline constexpr float kAoSky = 1e20f;
+struct AoView {
+    const float* ao = nullptr; // nullptr: AO off
+    const float* view_depth = nullptr;
+    u32 stride = 0, width = 0, height = 0;
+};
+
 // Per-frame constants the deferred shading pass needs to reconstruct view rays and positions.
 struct ShadeFrame {
     Lighting lighting;                // materials resolved (never empty)
@@ -165,6 +190,7 @@ struct ShadeFrame {
     float tan_half_fovy = 0.5f;
     float aspect = 1.0f;
     u32 width = 0, height = 0;
+    AoView ao;
 };
 
 // Two-level triangle id stored in the visibility buffer: (setup chunk, index within chunk).

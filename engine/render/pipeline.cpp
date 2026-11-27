@@ -113,7 +113,7 @@ void Pipeline::render(std::span<const MeshInstance> instances, const Camera& cam
     shade.height = fb.height();
 
     sw.reset();
-    raster_and_shade(fb, shade);
+    raster_and_shade(fb, shade, camera);
     stats_.raster_ms = sw.elapsed_ms();
     stats_.total_ms = total.elapsed_ms();
 }
@@ -518,40 +518,94 @@ void Pipeline::shadow_raster() {
     });
 }
 
-void Pipeline::raster_and_shade(Framebuffer& fb, const ShadeFrame& shade) {
+void Pipeline::raster_and_shade(Framebuffer& fb, ShadeFrame& shade, const Camera& camera) {
     const u32 tiles_x = fb.tiles_x();
     const u32 tiles = fb.tile_count();
     const u32 stride = fb.stride();
     u32* color = fb.color();
-    tile_cpu_ms_.resize(usize(tiles) * 2);
+    tile_cpu_ms_.resize(usize(tiles) * 3);
     double* tile_cpu_ms = tile_cpu_ms_.data();
 
-    jobs_.parallel_for(tiles, 1, [&](u32, u32 tile, u32) {
+    auto raster_tile = [&](u32 tile) {
         const i32 x0 = i32(tile % tiles_x * kTileSize);
         const i32 y0 = i32(tile / tiles_x * kTileSize);
         float* depth = fb.tile_depth(tile); // block-linear, kTilePixels contiguous
         u32* vis = fb.tile_visibility(tile);
         Stopwatch sw;
-
         std::fill_n(depth, kTilePixels, 0.0f);
         std::fill_n(vis, kTilePixels, kNoTriangle);
-
         for (u32 c = 0; c < chunks_; ++c) {
             const std::vector<u32>& bin = bins_[usize(c) * tiles + tile];
             const TriSetup* setups = chunk_ptrs_[c];
             for (const u32 local : bin)
                 raster_triangle_in_tile(setups[local], make_tri_id(c, local), x0, y0, depth, vis);
         }
-        tile_cpu_ms[usize(tile) * 2] = sw.elapsed_ms();
-        sw.reset();
+        tile_cpu_ms[usize(tile) * 3] = sw.elapsed_ms();
+    };
+    auto shade_one = [&](u32 tile) {
+        Stopwatch sw;
+        shade_tile(shade, chunk_ptrs_.data(), fb.tile_visibility(tile), color, stride,
+                   i32(tile % tiles_x * kTileSize), i32(tile / tiles_x * kTileSize));
+        tile_cpu_ms[usize(tile) * 3 + 1] = sw.elapsed_ms();
+    };
 
-        shade_tile(shade, chunk_ptrs_.data(), vis, color, stride, x0, y0);
-        tile_cpu_ms[usize(tile) * 2 + 1] = sw.elapsed_ms();
-    });
+    const AoSettings& aos = shade.lighting.ao;
+    if (!(aos.radius > 0.0f)) {
+        // One job per tile does both: its depth and visibility are still in cache for shading.
+        shade.ao = ao_view_ = {};
+        jobs_.parallel_for(tiles, 1, [&](u32, u32 tile, u32) {
+            raster_tile(tile);
+            shade_one(tile);
+            tile_cpu_ms[usize(tile) * 3 + 2] = 0.0;
+        });
+    } else {
+        // SSAO samples depth across tile borders: every tile must be rasterized before any AO
+        // texel is computed, and every raw texel before the blur reads its neighbourhood.
+        jobs_.parallel_for(tiles, 1, [&](u32, u32 tile, u32) { raster_tile(tile); });
+
+        Stopwatch ao_sw;
+        AoFrame ao;
+        ao.settings = aos;
+        ao.cam_right = shade.cam_right;
+        ao.cam_up = shade.cam_up;
+        ao.cam_forward = shade.cam_forward;
+        ao.near_z = camera.near_z;
+        ao.tan_half_fovy = shade.tan_half_fovy;
+        ao.aspect = shade.aspect;
+        ao.width = fb.width();
+        ao.height = fb.height();
+        ao.tiles_x = tiles_x;
+        ao.depth = fb.depth();
+        ao.visibility = fb.visibility();
+        ao.stride = stride / 2;
+        ao.half_width = (fb.width() + 1) / 2;
+        ao.half_height = (fb.height() + 1) / 2;
+        const usize texels = usize(ao.stride) * (fb.padded_height() / 2);
+        for (AlignedArray<float>* a : {&ao_raw_, &ao_, &ao_depth_}) a->resize(texels);
+        ao.raw = ao_raw_.data();
+        ao.ao = ao_.data();
+        ao.view_depth = ao_depth_.data();
+
+        jobs_.parallel_for(tiles, 1, [&](u32, u32 tile, u32) {
+            Stopwatch sw;
+            ssao_tile(ao, chunk_ptrs_.data(), tile);
+            tile_cpu_ms[usize(tile) * 3 + 2] = sw.elapsed_ms();
+        });
+        jobs_.parallel_for(tiles, 1, [&](u32, u32 tile, u32) {
+            Stopwatch sw;
+            ssao_blur_tile(ao, tile);
+            tile_cpu_ms[usize(tile) * 3 + 2] += sw.elapsed_ms();
+        });
+        stats_.ao_ms = ao_sw.elapsed_ms();
+
+        shade.ao = ao_view_ = {ao.ao, ao.view_depth, ao.stride, ao.half_width, ao.half_height};
+        jobs_.parallel_for(tiles, 1, [&](u32, u32 tile, u32) { shade_one(tile); });
+    }
 
     for (u32 t = 0; t < tiles; ++t) {
-        stats_.raster_cpu_ms += tile_cpu_ms[usize(t) * 2];
-        stats_.shade_cpu_ms += tile_cpu_ms[usize(t) * 2 + 1];
+        stats_.raster_cpu_ms += tile_cpu_ms[usize(t) * 3];
+        stats_.shade_cpu_ms += tile_cpu_ms[usize(t) * 3 + 1];
+        stats_.ao_cpu_ms += tile_cpu_ms[usize(t) * 3 + 2];
     }
 }
 

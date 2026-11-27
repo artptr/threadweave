@@ -16,6 +16,8 @@
                    ∥ vertices     ∥ tri chunks             ∥ 64×64 map tiles       │
                                ─► 2 setup + bin ─► 3 raster (vis buffer) ─► 3b shade ─► Framebuffer.color
                                   ∥ tri chunks      ∥ 64×64 tiles             (same tile job)
+                                                    with SSAO: 3 raster ║ AO ║ AO blur ║ 3b shade
+                                                               (each ║ a separate parallel_for over tiles)
 ```
 
 1. **Transform** (`Pipeline::transform`): `parallel_for` over vertices of each instance. Inputs and
@@ -89,9 +91,34 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      normal (`normal_offset` texels) plus a small depth bias, then run a 4×4-texel PCF (three
      bilinear taps per axis, fixed shape). Near a cascade's border it cross-fades into the next
      one; the last fades out to unshadowed. Skipped for pixels the key light can't reach anyway.
+   - Ambient occlusion (`ssao_at`, when `Lighting::ao.radius > 0`) scales the hemispheric
+     ambient and the fill light; water and emissive materials ignore it. See 3c.
    - Point-light shadows (`point_visibility`) scale that light's diffuse and specular where it
      reaches the surface (n·l > 0): offset and bias grow with distance from the light (texel size
      does), then one bilinear 2×2 lookup on the cube face the point falls on.
+
+3c. **Screen-space ambient occlusion** (`render/ssao.*`, `Lighting::ao`). AO reads depth across
+   tile borders, so with AO on, stage 3 runs as four `parallel_for`s over tiles instead of one:
+   raster every tile, raw AO, blur, shade. Each pass writes only its own tile's texels and reads
+   planes the previous pass completed, so the output stays independent of the thread count. With
+   AO off the fused raster+shade job runs as before.
+   - **Raw AO** (`ssao_tile`) at half resolution: texel (hx, hy) belongs to pixel (2hx, 2hy). View
+     depth comes from the depth plane (`near / depth`, reverse-Z), the normal from the visibility
+     buffer (the triangle's interpolated normal, which is smooth across facets and exact at
+     silhouettes, unlike a normal rebuilt from depth). 12 depth samples on a spiral disc of world radius
+     `radius`, capped at `max_screen_radius` of the frame height. Each sample occludes by
+     `max(0, cos(angle above the tangent plane) − bias) · max(0, 1 − d²/r²)`, and AO is
+     `1 − intensity · mean`. Below a 2-pixel disc (distant terrain) AO fades to 1 and is skipped.
+     The loop runs in three fixed-trip stages (sample pixels, gathers, occlusion terms); the first and
+     last vectorize.
+   - Rotation and radial offset of the spiral cycle over a 4×4 texel pattern (Bayer order). The
+     **blur** (`ssao_blur_tile`) is a 5×5 depth-aware box whose end taps have half weight, which
+     spans exactly one period of that pattern per axis: every texel averages all 16 rotations
+     (192 directions) and the pattern disappears without noise or temporal accumulation.
+   - **Upsample** (`ssao_at`, in shading): bilinear over the pixel's half-resolution neighbours,
+     each tap weighted down as its view depth departs from the pixel's (6% tolerance), so AO does not
+     bleed across silhouettes. Where AO is exactly 1 (open ground, nothing within the radius) the
+     shaded colour is bit-identical to AO off.
 
 ## Threading model
 
@@ -107,6 +134,8 @@ and the caller blocks until all workers have left the batch. It is deliberately 
 - Shadow maps (`Pipeline::shadow_depth_`: sun cascades, 4 MiB per 1024² cascade, then 6 faces
   per shadowed point light, 1.5 MiB per light at 256²) use the same tiled block-linear layout as
   framebuffer depth.
+- SSAO planes (raw AO, filtered AO, view depth) are half resolution, linear rows of
+  `stride / 2` floats, 1.4 MiB each at 1280×720.
 - Colour is linear (row `stride`) for presentation. Depth and visibility are **tiled block-linear**:
   tiles of 64×64 stored contiguously, 8×8 blocks contiguous inside a tile, pixels row-major inside a
   block. Use `Framebuffer::tiled_index` / `depth_at` / `visibility_at` to address them; never assume

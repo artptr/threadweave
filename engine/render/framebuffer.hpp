@@ -20,6 +20,16 @@ constexpr u32 tile_local_index(u32 lx, u32 ly) {
            lx % kBlockSize;
 }
 
+// Offset of texel (x, y) in a tiled block-linear plane `tiles_x` tiles wide splits into a column
+// part and a row part: index = tiled_col(x) + tiled_row(y, tiles_x). A filter footprint then needs
+// one index computation per column and per row instead of one per texel.
+constexpr u32 tiled_col(u32 x) {
+    return (x / kTileSize) * kTilePixels + tile_local_index(x % kTileSize, 0);
+}
+constexpr u32 tiled_row(u32 y, u32 tiles_x) {
+    return (y / kTileSize) * tiles_x * kTilePixels + tile_local_index(0, y % kTileSize);
+}
+
 // Render target, padded up to whole tiles so the rasterizer always processes full 8x8 blocks
 // without edge-of-screen branches. Pixels in the padding are scratch and never presented.
 //
@@ -57,6 +67,9 @@ public:
     float* tile_depth(u32 tile) { return depth_.data() + usize(tile) * kTilePixels; }
     u32* tile_visibility(u32 tile) { return visibility_.data() + usize(tile) * kTilePixels; }
     const u32* tile_visibility(u32 tile) const { return visibility_.data() + usize(tile) * kTilePixels; }
+
+    const float* depth() const { return depth_.data(); }         // whole plane, tile after tile
+    const u32* visibility() const { return visibility_.data(); } // whole plane, tile after tile
 
     float depth_at(u32 x, u32 y) const { return depth_[tiled_index(x, y)]; }
     u32 visibility_at(u32 x, u32 y) const { return visibility_[tiled_index(x, y)]; }

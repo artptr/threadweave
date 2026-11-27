@@ -14,6 +14,11 @@ DemoScene::DemoScene()
     lighting_.shadow.splits[0] = 8.0f;
     lighting_.shadow.splits[1] = 20.0f;
     lighting_.shadow.splits[2] = 50.0f;
+    // Where the knot's tube passes close to itself. The camera is close, so the screen cap is
+    // raised: at the default the disc would shrink below the gaps between passes.
+    lighting_.ao.radius = 1.0f;
+    lighting_.ao.intensity = 3.0f;
+    lighting_.ao.max_screen_radius = 0.15f;
     camera_.fovy_radians = 55.0f * kPi / 180.0f;
     camera_.near_z = 0.05f;
     update(0.0);

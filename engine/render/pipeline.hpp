@@ -6,6 +6,7 @@
 #include "render/mesh.hpp"
 #include "render/raster.hpp"
 #include "render/shading.hpp"
+#include "render/ssao.hpp"
 
 #include <span>
 #include <vector>
@@ -36,8 +37,9 @@ struct Camera {
 struct FrameStats {
     double transform_ms = 0, setup_ms = 0, raster_ms = 0, total_ms = 0; // wall clock
     double shadow_ms = 0; // wall clock: shadow map setup + raster (sun cascades + point cubes)
-    // CPU time summed over all tile jobs (all threads); splits raster_ms into its two halves.
-    double raster_cpu_ms = 0, shade_cpu_ms = 0;
+    double ao_ms = 0;     // wall clock: SSAO passes (part of raster_ms; 0 when AO is off)
+    // CPU time summed over all tile jobs (all threads); splits raster_ms into its parts.
+    double raster_cpu_ms = 0, ao_cpu_ms = 0, shade_cpu_ms = 0;
     u32 triangles_in = 0;    // submitted
     u32 triangles_setup = 0; // survived culling/clipping (after fan split)
     u32 setup_chunks = 0;
@@ -51,6 +53,8 @@ struct FrameStats {
 //   3. raster      parallel over 64x64 tiles; each tile walks bins in chunk order (= submission
 //                  order, so output is identical for any thread count), fills a depth+visibility
 //                  buffer, then shades every visible pixel exactly once (deferred, no overdraw cost)
+//                  With Lighting::ao enabled the tile job splits: raster all tiles, SSAO (two passes
+//                  over tiles at half resolution, they read depth across tile borders), then shade.
 // When Lighting::shadow enables it, a shadow pass runs between 1 and 2: the same setup/bin and
 // tiled raster, depth only, into one orthographic map per sun cascade and a cube map (six
 // perspective faces) per shadowed point light (see ShadowSettings).
@@ -64,6 +68,8 @@ public:
     const FrameStats& stats() const { return stats_; }
     // Shadow cascades of the last frame (cascades == 0 if shadows were off); for tests and tools.
     const ShadowFrame& shadow_frame() const { return shadow_; }
+    // Filtered SSAO of the last frame (ao == nullptr if AO was off); for tests and tools.
+    const AoView& ao_view() const { return ao_view_; }
 
 private:
     // Transformed geometry: one range per instance, then one per shadow proxy.
@@ -81,7 +87,7 @@ private:
     void shadow_setup_and_bin(const Lighting& lighting);
     void shadow_raster();
     void setup_and_bin(std::span<const MeshInstance> instances, const Viewport& vp, u32 tiles_x, u32 tiles);
-    void raster_and_shade(Framebuffer& fb, const ShadeFrame& shade);
+    void raster_and_shade(Framebuffer& fb, ShadeFrame& shade, const Camera& camera);
 
     JobSystem& jobs_;
     FrameStats stats_;
@@ -99,7 +105,10 @@ private:
     std::vector<std::vector<TriSetup>> chunk_setups_; // [chunk] -> setups
     std::vector<const TriSetup*> chunk_ptrs_;         // [chunk] -> chunk_setups_[chunk].data()
     std::vector<std::vector<u32>> bins_;              // [chunk * tiles + tile] -> local setup indices
-    AlignedArray<double> tile_cpu_ms_;                // [tile * 2 + {0: raster, 1: shade}]
+    AlignedArray<double> tile_cpu_ms_;                // [tile * 3 + {0: raster, 1: shade, 2: ao}]
+    // SSAO planes, half resolution (see AoFrame).
+    AlignedArray<float> ao_raw_, ao_, ao_depth_;
+    AoView ao_view_;
 
     // Shadow pass. Vertices in light space (x, y across the map, d along the light).
     AlignedArray<float> lx_, ly_, ld_;

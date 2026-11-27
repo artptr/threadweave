@@ -2,6 +2,7 @@
 
 #include "core/assert.hpp"
 #include "render/framebuffer.hpp"
+#include "render/ssao.hpp"
 
 #include <algorithm>
 #include <array>
@@ -107,15 +108,6 @@ TW_FORCEINLINE void water_slope(float x, float z, float t, float& dx, float& dz)
         dx += s * w.dx;
         dz += s * w.dz;
     }
-}
-
-// Offset of texel (x, y) in a tiled block-linear plane (Framebuffer::tiled_index layout) splits
-// into a column part and a row part, so a PCF footprint needs 4 + 4 index computations, not 16.
-TW_FORCEINLINE u32 tiled_col(u32 x) {
-    return (x / kTileSize) * kTilePixels + tile_local_index(x % kTileSize, 0);
-}
-TW_FORCEINLINE u32 tiled_row(u32 y, u32 tiles_x) {
-    return (y / kTileSize) * tiles_x * kTilePixels + tile_local_index(0, y % kTileSize);
 }
 
 // Lit fraction around map NDC (u, v) for receiver depth z (bias included), as kTaps bilinear
@@ -269,8 +261,14 @@ void shade_tile(const ShadeFrame& f, const TriSetup* const* chunk_setups, const 
             const float n_dot_f = max0(dot(n, fill_dir));
             const Vec3 h = normalize(key_dir + v);
             const float spec = pow64(max0(dot(n, h)));
-            const Vec3 ambient = lerp(L.ground_ambient, L.sky_zenith, n.y * 0.5f + 0.5f);
-            const Vec3 light = ambient + key * n_dot_l + L.fill_color * n_dot_f;
+            // Ambient occlusion darkens the light standing in for indirect bounce: the sky
+            // hemisphere and the fill. Water reflects the sky instead; emissive is unlit.
+            float ao = 1.0f;
+            if (f.ao.ao && m.model != ShadingModel::kWater && m.model != ShadingModel::kEmissive)
+                ao = ssao_at(f.ao, px, py, w);
+            const Vec3 ambient = lerp(L.ground_ambient, L.sky_zenith, n.y * 0.5f + 0.5f) * ao;
+            const Vec3 fill = L.fill_color * (n_dot_f * ao);
+            const Vec3 light = ambient + key * n_dot_l + fill;
 
             Vec3 c;
             Vec3 albedo = m.base; // for point lights
@@ -288,8 +286,7 @@ void shade_tile(const ShadeFrame& f, const TriSetup* const* chunk_setups, const 
                 // Fake soft shadow under the origin; with real shadows it only darkens the ambient.
                 const float contact = 0.25f + 0.75f * smoothstep(0.3f, 2.6f, r);
                 const float direct = f.shadow.cascades != 0 ? 1.0f : contact;
-                c = base * (ambient * (0.6f + 0.4f * contact) + key * (n_dot_l * direct) +
-                            L.fill_color * n_dot_f) +
+                c = base * (ambient * (0.6f + 0.4f * contact) + key * (n_dot_l * direct) + fill) +
                     key * (m.specular * spec * direct);
                 albedo = base;
                 break;
@@ -363,7 +360,7 @@ void shade_tile(const ShadeFrame& f, const TriSetup* const* chunk_setups, const 
                 const float var = std::sin(pos.x * 1.7f + pos.z * 1.3f) * std::sin(pos.z * 0.9f - pos.x * 0.4f);
                 albedo = m.base * (0.8f + 0.4f * var);
                 const float wrap = max0((dot(n, key_dir) + 0.4f) * (1.0f / 1.4f));
-                c = albedo * (ambient + key * wrap + L.fill_color * n_dot_f) + key * (m.specular * spec);
+                c = albedo * (ambient + key * wrap + fill) + key * (m.specular * spec);
                 break;
             }
             case ShadingModel::kCrystal: {

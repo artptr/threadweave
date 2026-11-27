@@ -182,3 +182,43 @@ Knot scene (no point lights; gains from the small-triangle path):
 Knot shade CPU reads ~3% higher (36.70 → 38.07 single-thread) although that scene's shading does
 the same work (no point lights, identical output); likely code layout from the templated PCF.
 Watch it in the next shading change.
+
+### 2026-11-27 — screen-space ambient occlusion
+
+Half-resolution SSAO between raster and shade (see ARCHITECTURE 3c): 12 depth samples per texel,
+5×5 depth-aware blur, depth-aware bilinear upsample in shading. Enabled in both scenes
+(`sanctuary`: radius 1.5, intensity 4; `knot`: radius 1.0, intensity 3, screen cap 0.15).
+`tw_bench` gained `ao` (wall time of the two AO passes, part of raster+shade) and `ao cpu`
+columns and `--ao 0|1`. With AO off the tile stage runs fused as before. Sanctuary's AO-off
+last-frame hash is identical to the previous commit. On knot 3 pixels differ by 1 LSB: the fill
+term now goes through the AO factor, which changes FMA contraction in the checker shader.
+
+`headless` preset, 150 frames after 20 warmup, all runs back to back in one session. "before" =
+previous commit, "off" = `--ao 0`, "on" = default.
+
+Sanctuary (frame ms):
+
+| threads | before | off    | on     | ao wall | ao cpu | shade cpu (off → on) | fps on |
+|--------:|-------:|-------:|-------:|--------:|-------:|---------------------:|-------:|
+| 1       | 111.35 | 112.84 | 127.93 | 11.35   | 11.33  | 72.39 → 76.53        | 7.8    |
+| 4       | 31.40  | 31.85  | 35.45  | 3.04    | 11.81  | 74.78 → 77.61        | 28.2   |
+| 8       | 17.00  | 17.39  | 19.20  | 1.66    | 12.13  | 78.39 → 80.25        | 52.1   |
+| 10      | 16.37  | 16.51  | 18.57  | 1.59    | 14.03  | 90.85 → 94.44        | 53.8   |
+
+Knot (frame ms):
+
+| threads | before | off   | on    | ao wall | ao cpu | shade cpu (off → on) | fps on |
+|--------:|-------:|------:|------:|--------:|-------:|---------------------:|-------:|
+| 1       | 57.56  | 57.64 | 67.47 | 8.62    | 8.60   | 38.49 → 39.94        | 14.8   |
+| 4       | 15.76  | 15.60 | 18.23 | 2.33    | 8.97   | 39.04 → 40.37        | 54.9   |
+| 8       | 8.90   | 8.81  | 10.35 | 1.29    | 9.20   | 40.34 → 41.70        | 96.6   |
+| 10      | 8.57   | 8.49  | 10.09 | 1.25    | 10.83  | 47.12 → 48.98        | 99.1   |
+
+AO costs +10% frame time on sanctuary at 8 threads, +17% on knot (a light scene where the fixed
+per-pixel cost weighs more). Raster CPU barely changes even though depth and visibility are now
+re-read by a later pass instead of staying hot in the tile job. Single-thread sanctuary split:
+raw AO 8.1 ms (2.8M depth samples, ~3 ns each), blur 3.3 ms (25 scalar taps per texel),
+upsample in shading +4 ms (4 taps and two divides per pixel). The AO passes scale like the rest
+of the tile stage (6.8× at 8 threads). `vecreport`: the sample-offset and occlusion-term loops of
+`ssao_tile` vectorize (width 4, the sum keeps its order); the blur does not (FP reduction).
+Follow-ups in ROADMAP.

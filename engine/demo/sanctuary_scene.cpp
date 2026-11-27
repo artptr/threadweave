@@ -280,6 +280,9 @@ SanctuaryScene::SanctuaryScene()
     lighting_.shadow.splits[1] = 32.0f;
     lighting_.shadow.splits[2] = 70.0f;
     lighting_.shadow.splits[3] = 160.0f; // mountain ring
+    // Contact shading at column bases, altar steps, under the lintels, between trees and crystals.
+    lighting_.ao.radius = 1.5f;
+    lighting_.ao.intensity = 4.0f;
 
     camera_.fovy_radians = 55.0f * kPi / 180.0f;
     camera_.near_z = 0.05f;

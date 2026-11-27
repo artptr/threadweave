@@ -10,11 +10,11 @@ Demo scenes (`--scene NAME`):
 - `sanctuary` (default): a ruined ring of columns on an island at golden hour. A gold torus knot
   floats over the altar, six orbs circle it as coloured point lights, and around it are procedural
   terrain, animated water reflecting the sky, a forest of ~500 trees, crystal clusters and height
-  fog, with dynamic cascaded sun shadows, and each orb casts shadows from its own light. About
-  244k triangles, ~60 fps at 1280×720 on a 10-core Apple Silicon laptop (~105 fps with
-  `--no-shadows`).
+  fog, with dynamic cascaded sun shadows, and each orb casts shadows from its own light, plus
+  screen-space ambient occlusion. About 244k triangles, ~54 fps at 1280×720 on a 10-core Apple
+  Silicon laptop (~60 fps with `--no-ao`, ~105 fps with `--no-shadows --no-ao`).
 - `knot`: the milestone-1 scene, a 148k-triangle torus knot casting a shadow on a fogged checker
-  ground, ~115 fps (~200 fps without shadows).
+  ground, ~100 fps (~117 fps with `--no-ao`, ~200 fps without shadows and AO).
   `tw_bench` uses it by default so numbers stay comparable (see [docs/PERFORMANCE.md](docs/PERFORMANCE.md)).
 
 ## How it renders
@@ -30,7 +30,9 @@ A sort-middle, tiled, deferred pipeline:
 Sun shadows reuse the same setup, binning and tiled rasterizer, depth only, into cascaded
 orthographic shadow maps that are re-rendered every frame (between steps 1 and 2); shading
 filters them with a 4×4-texel PCF. Point lights can cast shadows too, through cube maps rendered
-in the same pass, and dense meshes can cast through a lower-detail shadow proxy.
+in the same pass, and dense meshes can cast through a lower-detail shadow proxy. Screen-space
+ambient occlusion runs between raster and shade at half resolution, from the depth plane and the
+visibility buffer's normals.
 
 The output is bit-identical for any thread count. Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -56,8 +58,8 @@ ctest --preset headless
 ```
 
 App options: `--scene NAME`, `--headless`, `--frames N`, `--threads N`, `--size WxH`, `--out DIR`,
-`--save-every K`, `--no-shadows`. `tw_bench` also takes `--scene` (default `knot`) and
-`--shadows 0|1` (default 1).
+`--save-every K`, `--no-shadows`, `--no-ao`. `tw_bench` also takes `--scene` (default `knot`),
+`--shadows 0|1` and `--ao 0|1` (both default 1).
 
 Other presets: `debug`, `relwithdebinfo`, `native` (adds `-march=native`, for local benchmarks only),
 `asan`, `tsan`, `vecreport` (prints auto-vectorization remarks).

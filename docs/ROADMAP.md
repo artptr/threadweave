@@ -22,7 +22,10 @@ presenters, tests (fill rule, clipping, determinism), benchmark, CI.
       per-cascade caster culling (clusters), cheaper far cascades (lower resolution)
 - [x] Point-light shadows: cube maps for the sanctuary orbs, shadow proxies for dense casters
 - [ ] Anti-aliasing: 4× MSAA in the visibility buffer, or temporal AA with jittered projection
-- [ ] Screen-space ambient occlusion from the depth plane
+- [x] Screen-space ambient occlusion from the depth plane: half resolution, normals from the
+      visibility buffer, 4×4 interleaved spiral + exact-period depth-aware blur, bilateral upsample
+- [ ] SSAO cost: blur in two separable passes or share it with the upsample, vectorize the blur
+      and the upsample in shading (−7 ms of the +15 ms single-thread cost on sanctuary is there)
 - [ ] Textures with mipmapping (trilinear, cache-friendly tiled/swizzled storage)
 - [ ] Bloom + filmic post chain, per-tile where possible
 - [ ] Normal mapping, simple PBR (GGX) materials
