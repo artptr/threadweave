@@ -2,7 +2,7 @@
 // and reports per-stage averages plus scaling vs. the first entry.
 //
 //   tw_bench [--threads 1,2,4,8] [--frames 200] [--warmup 20] [--size 1280x720] [--scene knot]
-//            [--shadows 1] [--ao 1]
+//            [--shadows 1] [--ao 1] [--msaa 4]
 //
 // The default scene stays "knot" so numbers remain comparable with docs/PERFORMANCE.md history.
 
@@ -47,6 +47,7 @@ int main(int argc, char** argv) {
     std::string scene_name = "knot";
     bool shadows = true;
     bool ao = true;
+    u32 msaa = 4;
 
     for (int i = 1; i < argc; i += 2) {
         const char* a = argv[i];
@@ -57,12 +58,13 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(a, "--scene")) scene_name = v;
         else if (!std::strcmp(a, "--shadows")) shadows = std::strtoul(v, nullptr, 10) != 0;
         else if (!std::strcmp(a, "--ao")) ao = std::strtoul(v, nullptr, 10) != 0;
+        else if (!std::strcmp(a, "--msaa")) msaa = u32(std::strtoul(v, nullptr, 10));
         else if (!std::strcmp(a, "--warmup")) warmup = u32(std::strtoul(v, nullptr, 10));
         else if (!std::strcmp(a, "--size")) {
             if (std::sscanf(v, "%ux%u", &width, &height) != 2) return 2;
         } else { std::fprintf(stderr, "unknown option %s\n", a); return 2; }
     }
-    if (frames == 0 || threads.empty()) return 2;
+    if (frames == 0 || threads.empty() || (msaa != 1 && msaa != kMaxSamples)) return 2;
 
     const std::unique_ptr<Scene> scene_ptr = make_scene(scene_name);
     if (!scene_ptr) {
@@ -71,18 +73,23 @@ int main(int argc, char** argv) {
         return 2;
     }
     Scene& scene = *scene_ptr;
-    Framebuffer fb(width, height);
-    std::printf("threadweave bench: scene %s, %ux%u, %u frames (+%u warmup), hw threads %u, shadows %s, ao %s\n",
-                scene_name.c_str(), width, height, frames, warmup, hw, shadows ? "on" : "off", ao ? "on" : "off");
+    Framebuffer fb(width, height, msaa);
+    std::printf(
+        "threadweave bench: scene %s, %ux%u, %u frames (+%u warmup), hw threads %u, shadows %s, ao %s, "
+        "msaa %ux\n",
+        scene_name.c_str(), width, height, frames, warmup, hw, shadows ? "on" : "off", ao ? "on" : "off",
+        msaa);
     // "raster+shade" is the whole tile stage; "ao" is the SSAO part of it (wall clock).
-    std::printf("%8s %9s %8s %8s %8s %13s %7s %9s %8s %9s %8s %8s\n", "threads", "frame ms", "xform", "shadow",
-                "setup", "raster+shade", "ao", "rast cpu", "ao cpu", "shade cpu", "fps", "speedup");
+    // "shade/px": shading evaluations per pixel (1.00 without MSAA; edge pixels shade each triangle).
+    std::printf("%8s %9s %8s %8s %8s %13s %7s %9s %8s %9s %8s %8s %8s\n", "threads", "frame ms", "xform",
+                "shadow", "setup", "raster+shade", "ao", "rast cpu", "ao cpu", "shade cpu", "shade/px", "fps",
+                "speedup");
 
     double baseline = 0.0;
     for (unsigned t : threads) {
         JobSystem jobs(t);
         Pipeline pipeline(jobs);
-        double total = 0, xf = 0, sh = 0, su = 0, ra = 0, rc = 0, sc = 0, ao_w = 0, ao_c = 0;
+        double total = 0, xf = 0, sh = 0, su = 0, ra = 0, rc = 0, sc = 0, ao_w = 0, ao_c = 0, pts = 0;
         for (u32 f = 0; f < warmup + frames; ++f) {
             scene.update(f / 60.0);
             Lighting lighting = scene.lighting();
@@ -102,12 +109,14 @@ int main(int argc, char** argv) {
             sc += s.shade_cpu_ms;
             ao_w += s.ao_ms;
             ao_c += s.ao_cpu_ms;
+            pts += s.shaded_points;
         }
         const double avg = total / frames;
         if (baseline == 0.0) baseline = avg;
-        std::printf("%8u %9.2f %8.2f %8.2f %8.2f %13.2f %7.2f %9.2f %8.2f %9.2f %8.1f %7.2fx\n",
-                    jobs.thread_count(), avg, xf / frames, sh / frames, su / frames, ra / frames, ao_w / frames,
-                    rc / frames, ao_c / frames, sc / frames, 1000.0 / avg, baseline / avg);
+        std::printf("%8u %9.2f %8.2f %8.2f %8.2f %13.2f %7.2f %9.2f %8.2f %9.2f %8.3f %8.1f %7.2fx\n",
+                    jobs.thread_count(), avg, xf / frames, sh / frames, su / frames, ra / frames,
+                    ao_w / frames, rc / frames, ao_c / frames, sc / frames,
+                    pts / frames / (double(width) * height), 1000.0 / avg, baseline / avg);
     }
     return 0;
 }

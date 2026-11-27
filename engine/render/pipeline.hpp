@@ -44,6 +44,9 @@ struct FrameStats {
     u32 triangles_setup = 0; // survived culling/clipping (after fan split)
     u32 setup_chunks = 0;
     u32 shadow_triangles = 0; // depth setups over all shadow maps
+    // Shading evaluations (sky included): one per pixel, plus one per extra distinct triangle in
+    // pixels whose MSAA samples see several. Equals the pixel count without MSAA.
+    u32 shaded_points = 0;
 };
 
 // Sort-middle tiled renderer:
@@ -53,6 +56,8 @@ struct FrameStats {
 //   3. raster      parallel over 64x64 tiles; each tile walks bins in chunk order (= submission
 //                  order, so output is identical for any thread count), fills a depth+visibility
 //                  buffer, then shades every visible pixel exactly once (deferred, no overdraw cost)
+//                  With a multisampled Framebuffer (4x) coverage and depth are per sample; a pixel
+//                  is shaded once per distinct triangle among its samples and resolved by coverage.
 //                  With Lighting::ao enabled the tile job splits: raster all tiles, SSAO (two passes
 //                  over tiles at half resolution, they read depth across tile borders), then shade.
 // When Lighting::shadow enables it, a shadow pass runs between 1 and 2: the same setup/bin and
@@ -106,6 +111,7 @@ private:
     std::vector<const TriSetup*> chunk_ptrs_;         // [chunk] -> chunk_setups_[chunk].data()
     std::vector<std::vector<u32>> bins_;              // [chunk * tiles + tile] -> local setup indices
     AlignedArray<double> tile_cpu_ms_;                // [tile * 3 + {0: raster, 1: shade, 2: ao}]
+    AlignedArray<u32> tile_shaded_;                   // [tile] -> shading evaluations
     // SSAO planes, half resolution (see AoFrame).
     AlignedArray<float> ao_raw_, ao_, ao_depth_;
     AoView ao_view_;

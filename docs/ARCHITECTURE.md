@@ -18,6 +18,7 @@
                                   ∥ tri chunks      ∥ 64×64 tiles             (same tile job)
                                                     with SSAO: 3 raster ║ AO ║ AO blur ║ 3b shade
                                                                (each ║ a separate parallel_for over tiles)
+                                                    with 4x MSAA: 3 rasters 4 sample planes, 3b resolves (3d)
 ```
 
 1. **Transform** (`Pipeline::transform`): `parallel_for` over vertices of each instance. Inputs and
@@ -122,6 +123,38 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      bleed across silhouettes. Where AO is exactly 1 (open ground, nothing within the radius) the
      shaded colour is bit-identical to AO off.
 
+3d. **Multisample anti-aliasing** (`Framebuffer` constructed with 4 samples; the app and `tw_bench`
+   default, `--msaa 1` turns it off and is bit-identical to the single-sample renderer).
+   - **Samples**: 4x rotated grid at (−2,−6), (6,−2), (−6,2), (2,6) sixteenths of a pixel from the
+     centre (`kSampleOffsets4`): one sample per row and column of the 4×4 sub-grid, so near-horizontal
+     and near-vertical edges get four coverage levels. The offsets lie on the snapping grid and the
+     edge coefficients `a`, `b` are multiples of 16, so a sample's edge function is the pixel-centre
+     one plus an exact integer: each sample keeps the exact top-left rule, and meshes stay
+     watertight per sample.
+   - **Setup/bin**: the pixel bbox is widened by the largest offset (`Viewport::sample_margin`), and
+     tiles are tested with the same margin (`triangle_may_cover`), so slivers that cover only
+     off-centre samples survive.
+   - **Raster** (`raster_triangle_samples_in_tile`): per triangle and 8×8 block the edge values are
+     computed once; each sample then gets its own reject/accept test and runs the same 64-trip
+     kernel into its own plane, with depth evaluated at the shifted point. Sample 0 is the
+     framebuffer's regular depth/visibility plane, so SSAO, `depth_at` and `visibility_at` read it as
+     before; samples 1–3 live in extra planes of the same tiled layout
+     (`Framebuffer::tile_sample_depth` / `tile_sample_visibility`). A tile's working set grows to
+     128 KiB (L2).
+   - **Resolve** (`shade_tile`, `resolve_edge_pixel`): a pixel whose four sample ids agree (most
+     pixels) is shaded once at its centre, exactly as without MSAA. Otherwise samples are grouped
+     by triangle (sky is a group too), each group is shaded once at the centroid of its samples
+     (inside its triangle, so attributes never extrapolate past an edge), and the tonemapped
+     colours are averaged by coverage before sRGB quantization. Resolving after the tonemap keeps
+     a bright edge on a dark background at its visible coverage instead of letting the HDR value
+     dominate the pixel.
+   - Edges between triangles of one mesh resolve too. That costs extra shading (≈1.2 evaluations
+     per pixel on sanctuary), but it supersamples shading exactly where it changes fastest (the rim
+     light along silhouettes, snow lines on ridges), and colour edges that follow triangle edges
+     (the checker floor) come out smooth. A merge of same-surface pixels was measured and
+     rejected (see PERFORMANCE.md). Shading aliasing *inside* a triangle (procedural patterns,
+     specular sparkle) is not addressed: MSAA shades once per triangle per pixel.
+
 ## Threading model
 
 `JobSystem` is a fork-join pool: N-1 workers + the calling thread. `parallel_for` publishes a batch
@@ -136,6 +169,8 @@ and the caller blocks until all workers have left the batch. It is deliberately 
 - Shadow maps (`Pipeline::shadow_depth_`: sun cascades, 4 MiB per 1024² cascade, then 6 faces
   per shadowed point light, 1.5 MiB per light at 256²) use the same tiled block-linear layout as
   framebuffer depth.
+- With 4x MSAA, three extra depth planes and three extra visibility planes (samples 1–3) of the same
+  size and layout: 22.5 MiB at 1280×720.
 - SSAO planes (raw AO, filtered AO, view depth) are half resolution, linear rows of
   `stride / 2` floats, 1.4 MiB each at 1280×720.
 - Colour is linear (row `stride`) for presentation. Depth and visibility are **tiled block-linear**:

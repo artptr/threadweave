@@ -11,10 +11,10 @@ Demo scenes (`--scene NAME`):
   floats over the altar, six orbs circle it as coloured point lights, and around it are procedural
   terrain, animated water reflecting the sky, a forest of ~500 trees, crystal clusters and height
   fog, with dynamic cascaded sun shadows, and each orb casts shadows from its own light, plus
-  screen-space ambient occlusion. About 244k triangles, ~54 fps at 1280×720 on a 10-core Apple
-  Silicon laptop (~60 fps with `--no-ao`, ~105 fps with `--no-shadows --no-ao`).
+  screen-space ambient occlusion and 4x MSAA. About 244k triangles, ~41 fps at 1280×720 on a
+  10-core Apple Silicon laptop (~52 fps with `--msaa 1`).
 - `knot`: the milestone-1 scene, a 148k-triangle torus knot casting a shadow on a fogged checker
-  ground, ~100 fps (~117 fps with `--no-ao`, ~200 fps without shadows and AO).
+  ground, ~76 fps (~99 fps with `--msaa 1`).
   `tw_bench` uses it by default so numbers stay comparable (see [docs/PERFORMANCE.md](docs/PERFORMANCE.md)).
 
 ## How it renders
@@ -26,6 +26,10 @@ A sort-middle, tiled, deferred pipeline:
    top-left fill rule, binned into 64×64 tiles per triangle chunk, with no atomics.
 3. **Raster + shade**: one job per tile. Hierarchical 8×8 block reject/accept, a reverse-Z depth test
    into a visibility buffer, then each visible pixel is shaded exactly once.
+
+Anti-aliasing is 4x rotated-grid MSAA in the visibility buffer: coverage and depth are exact per
+sample, a pixel is shaded once per distinct triangle among its samples (at their centroid), and
+the samples are resolved after tonemapping.
 
 Sun shadows reuse the same setup, binning and tiled rasterizer, depth only, into cascaded
 orthographic shadow maps that are re-rendered every frame (between steps 1 and 2); shading
@@ -58,8 +62,8 @@ ctest --preset headless
 ```
 
 App options: `--scene NAME`, `--headless`, `--frames N`, `--threads N`, `--size WxH`, `--out DIR`,
-`--save-every K`, `--no-shadows`, `--no-ao`. `tw_bench` also takes `--scene` (default `knot`),
-`--shadows 0|1` and `--ao 0|1` (both default 1).
+`--save-every K`, `--no-shadows`, `--no-ao`, `--msaa 1|4` (default 4). `tw_bench` also takes
+`--scene` (default `knot`), `--shadows 0|1`, `--ao 0|1` (both default 1) and `--msaa 1|4` (default 4).
 
 Other presets: `debug`, `relwithdebinfo`, `native` (adds `-march=native`, for local benchmarks only),
 `asan`, `tsan`, `vecreport` (prints auto-vectorization remarks).

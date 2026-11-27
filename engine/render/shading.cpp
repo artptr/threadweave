@@ -41,6 +41,16 @@ TW_FORCEINLINE u32 encode(Vec3 c, float exposure, const u8* lut) {
     return pack_rgb(q(c.x), q(c.y), q(c.z));
 }
 
+// encode() in two halves, for MSAA resolve: samples are averaged after tonemapping (display-
+// referred, so a bright edge next to a dark one blends as it looks), before sRGB quantization.
+TW_FORCEINLINE Vec3 tonemap3(Vec3 c, float exposure) {
+    return {tonemap(c.x * exposure), tonemap(c.y * exposure), tonemap(c.z * exposure)};
+}
+TW_FORCEINLINE u32 quantize(Vec3 t, const u8* lut) {
+    auto q = [&](float v) { return u32(lut[static_cast<int>(v * float(kSrgbLutSize - 1) + 0.5f)]); };
+    return pack_rgb(q(t.x), q(t.y), q(t.z));
+}
+
 TW_FORCEINLINE float smoothstep(float e0, float e1, float x) {
     const float t = clamp01((x - e0) / (e1 - e0));
     return t * t * (3.0f - 2.0f * t);
@@ -209,210 +219,301 @@ const MaterialDesc kDefaultMaterials[] = {
 
 std::span<const MaterialDesc> default_materials() { return kDefaultMaterials; }
 
-void shade_tile(const ShadeFrame& f, const TriSetup* const* chunk_setups, const u32* tile_visibility,
-                u32* color, u32 stride, i32 tile_x0, i32 tile_y0) {
-    const u8* lut = srgb_lut().data();
+// Linear (pre-exposure) colour of triangle `id` (or the sky for kNoTriangle) seen through screen
+// point (sx, sy) of pixel (px, py). Attributes are interpolated at (sx, sy): the pixel centre, or
+// with MSAA the centroid of the samples the triangle covers, which lies inside the triangle.
+namespace {
+
+// Per-tile constants of shade_point, hoisted out of the pixel loop (stores to the colour plane
+// could alias ShadeFrame fields, so the compiler cannot hoist them itself).
+struct PointConsts {
+    Vec3 key_dir, fill_dir; // normalized
+    float inv_w, inv_h;     // 2 / width, 2 / height: pixel -> NDC
+};
+
+TW_FORCEINLINE PointConsts point_consts(const ShadeFrame& f) {
+    return {normalize(f.lighting.key_dir), normalize(f.lighting.fill_dir), 2.0f / float(f.width),
+            2.0f / float(f.height)};
+}
+
+TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chunk_setups,
+                                const PointConsts& pc, u32 id, float sx, float sy, i32 px, i32 py) {
     const Lighting& L = f.lighting;
-    const MaterialDesc* materials = L.materials.data();
-    const Vec3 key_dir = normalize(L.key_dir);
-    const Vec3 fill_dir = normalize(L.fill_dir);
+    const Vec3 key_dir = pc.key_dir, fill_dir = pc.fill_dir;
+    if (id == kNoTriangle) {
+        const float ndc_x = sx * pc.inv_w - 1.0f;
+        const float ndc_y = 1.0f - sy * pc.inv_h;
+        const Vec3 dir = normalize(f.cam_forward + f.cam_right * (ndc_x * f.tan_half_fovy * f.aspect) +
+                                   f.cam_up * (ndc_y * f.tan_half_fovy));
+        return sky_color(f, dir, key_dir);
+    }
+
+    const TriSetup& t = chunk_setups[id >> kTriIdLocalBits][id & ((1u << kTriIdLocalBits) - 1)];
+    TW_ASSERT(t.material < L.materials.size());
+    const MaterialDesc& m = L.materials[t.material];
+    const float fx = sx - t.ox;
+    const float fy = sy - t.oy;
+    auto plane = [&](const float p[3]) { return p[0] + p[1] * fx + p[2] * fy; };
+    const float w = 1.0f / plane(t.inv_w);
+    const Vec3 n = normalize(Vec3{plane(t.attr[0]), plane(t.attr[1]), plane(t.attr[2])});
+    const Vec3 pos = Vec3{plane(t.attr[3]), plane(t.attr[4]), plane(t.attr[5])} * w;
+    const Vec3 to_eye = f.camera_pos - pos;
+    const float dist = length(to_eye);
+    const Vec3 v = to_eye * (1.0f / dist);
+
+    // Key light after shadowing. The lookup is skipped where the key light cannot contribute
+    // anyway: faces turned away from it (foliage's wrapped diffuse reaches a bit further),
+    // emissive surfaces. Water shades with its own wave normal, so it always looks up.
+    float sun = 1.0f;
+    const float sun_from = m.model == ShadingModel::kFoliage ? -0.4f : 0.0f;
+    if (f.shadow.cascades != 0 && m.model != ShadingModel::kEmissive &&
+        (dot(n, key_dir) > sun_from || m.model == ShadingModel::kWater))
+        sun = sun_visibility(f.shadow, pos, n);
+    const Vec3 key = L.key_color * sun;
+
+    const float n_dot_l = max0(dot(n, key_dir));
+    const float n_dot_f = max0(dot(n, fill_dir));
+    const Vec3 h = normalize(key_dir + v);
+    const float spec = pow64(max0(dot(n, h)));
+    // Ambient occlusion darkens the light standing in for indirect bounce: the sky
+    // hemisphere and the fill. Water reflects the sky instead; emissive is unlit.
+    float ao = 1.0f;
+    if (f.ao.ao && m.model != ShadingModel::kWater && m.model != ShadingModel::kEmissive)
+        ao = ssao_at(f.ao, px, py, w);
+    const Vec3 ambient = lerp(L.ground_ambient, L.sky_zenith, n.y * 0.5f + 0.5f) * ao;
+    const Vec3 fill = L.fill_color * (n_dot_f * ao);
+    const Vec3 light = ambient + key * n_dot_l + fill;
+
+    Vec3 c;
+    Vec3 albedo = m.base; // for point lights
+    Vec3 pl_normal = n;
+    float spec_k = m.specular;
+    switch (m.model) {
+    case ShadingModel::kChecker: {
+        const int cx = static_cast<int>(std::floor(pos.x));
+        const int cz = static_cast<int>(std::floor(pos.z));
+        // Fade pattern contrast with distance to hide minification aliasing (MSAA does not filter
+        // patterns inside a triangle).
+        const float contrast = 1.0f - smoothstep(6.0f, 28.0f, dist);
+        const float tone = ((cx ^ cz) & 1) ? 0.5f + 0.25f * contrast : 0.5f - 0.25f * contrast;
+        const Vec3 base = m.base * tone;
+        const float r = std::sqrt(pos.x * pos.x + pos.z * pos.z);
+        // Fake soft shadow under the origin; with real shadows it only darkens the ambient.
+        const float contact = 0.25f + 0.75f * smoothstep(0.3f, 2.6f, r);
+        const float direct = f.shadow.cascades != 0 ? 1.0f : contact;
+        c = base * (ambient * (0.6f + 0.4f * contact) + key * (n_dot_l * direct) + fill) +
+            key * (m.specular * spec * direct);
+        albedo = base;
+        break;
+    }
+    case ShadingModel::kTerrain: {
+        const float var = 0.5f + 0.5f * std::sin(pos.x * 0.43f + 2.0f * std::sin(pos.z * 0.31f));
+        const Vec3 grass = lerp(Vec3{0.10f, 0.20f, 0.05f}, Vec3{0.24f, 0.30f, 0.08f}, var);
+        const Vec3 rock{0.30f, 0.27f, 0.25f};
+        const Vec3 sand{0.60f, 0.51f, 0.36f};
+        const Vec3 snow{0.86f, 0.89f, 0.93f};
+        Vec3 a = lerp(grass, rock, 1.0f - smoothstep(0.70f, 0.86f, n.y));
+        a = lerp(a, sand, 1.0f - smoothstep(m.param[0] - 0.35f, m.param[0] + 0.35f, pos.y));
+        const float snowy =
+            smoothstep(m.param[1], m.param[1] + 2.5f, pos.y + 3.0f * var) * smoothstep(0.55f, 0.75f, n.y);
+        a = lerp(a, snow, snowy);
+        albedo = a * m.base;
+        spec_k = m.specular * snowy;
+        c = albedo * light + key * (spec_k * spec);
+        break;
+    }
+    case ShadingModel::kWater: {
+        const float calm = 1.0f - smoothstep(12.0f, 45.0f, dist); // fade ripples before they alias
+        float slope_x, slope_z;
+        water_slope(pos.x, pos.z, L.time, slope_x, slope_z);
+        const Vec3 wn = normalize(Vec3{-slope_x * calm, 1.0f, -slope_z * calm});
+        const float ndv = max0(dot(wn, v));
+        Vec3 r = wn * (2.0f * dot(wn, v)) - v;
+        r.y = std::fabs(r.y);
+        const Vec3 refl = sky_color(f, normalize(r), key_dir);
+        const float k = 1.0f - ndv;
+        const float k2 = k * k;
+        const float fresnel = m.param[0] + (1.0f - m.param[0]) * k2 * k2 * k;
+        const Vec3 deep = m.base * (L.sky_zenith + ambient * 0.5f + key * (0.15f * max0(dot(wn, key_dir))));
+        const float glint = pow64(pow64(max0(dot(wn, normalize(key_dir + v)))));
+        c = lerp(deep, refl, fresnel) + key * (m.specular * glint);
+        albedo = m.base * 0.5f;
+        pl_normal = wn;
+        break;
+    }
+    case ShadingModel::kStone: {
+        const float vein = std::sin(pos.x * 2.1f + 3.0f * std::sin(pos.y * 1.3f + pos.z * 1.7f));
+        Vec3 a = m.base * (0.92f + 0.08f * vein);
+        if (m.param[2] > 0.0f && n.y > 0.9f) {
+            const float dx = pos.x - m.param[0], dz = pos.z - m.param[1];
+            const float r = std::sqrt(dx * dx + dz * dz);
+            const float ring = r / m.param[2];
+            const float ring_i = std::floor(ring);
+            const float fr = fract(ring);
+            const float tiles = m.param[3] * std::max(1.0f, ring_i);
+            const float ang = (std::atan2(dz, dx) * (0.5f / kPi) + 0.5f) * tiles;
+            const float fa = fract(ang);
+            const float g_r = std::min(fr, 1.0f - fr) * m.param[2];
+            const float g_a = std::min(fa, 1.0f - fa) * (2.0f * kPi * r / tiles);
+            const float g = ring_i < 1.0f ? g_r : std::min(g_r, g_a);
+            const float fade = 1.0f - smoothstep(8.0f, 30.0f, dist);
+            const float line = 1.0f - smoothstep(0.015f, 0.04f + dist * 0.002f, g);
+            // Per-tile tone from a cheap integer hash of (ring, sector).
+            u32 hsh = u32(ring_i) * 0x9E3779B1u ^ u32(std::floor(ang)) * 0x85EBCA77u;
+            hsh ^= hsh >> 15;
+            hsh *= 0x2C1B3C6Du;
+            hsh ^= hsh >> 12;
+            const float tone = 0.9f + 0.2f * float(hsh & 1023u) / 1023.0f;
+            a = a * (1.0f + (tone - 1.0f) * fade) * (1.0f - 0.5f * line * fade);
+        }
+        albedo = a;
+        c = a * light + key * (m.specular * spec);
+        break;
+    }
+    case ShadingModel::kFoliage: {
+        const float var = std::sin(pos.x * 1.7f + pos.z * 1.3f) * std::sin(pos.z * 0.9f - pos.x * 0.4f);
+        albedo = m.base * (0.8f + 0.4f * var);
+        const float wrap = max0((dot(n, key_dir) + 0.4f) * (1.0f / 1.4f));
+        c = albedo * (ambient + key * wrap + fill) + key * (m.specular * spec);
+        break;
+    }
+    case ShadingModel::kCrystal: {
+        const float rb = 1.0f - max0(dot(n, v));
+        c = m.base * (light * 0.6f + Vec3{m.param[0], m.param[0], m.param[0]}) + key * (m.specular * spec) +
+            m.rim_color * (m.rim * rb * rb);
+        break;
+    }
+    case ShadingModel::kEmissive: {
+        const float ndv = max0(dot(n, v));
+        const float core = (ndv * ndv) * (ndv * ndv);
+        c = m.base * (m.param[0] * (0.55f + 0.45f * ndv)) + Vec3{1.0f, 1.0f, 1.0f} * (m.param[1] * core);
+        albedo = Vec3{};
+        spec_k = 0.0f;
+        break;
+    }
+    case ShadingModel::kMatte:
+        c = m.base * light + key * (m.specular * spec);
+        break;
+    case ShadingModel::kMetal:
+    default: {
+        const float rim_base = 1.0f - max0(dot(n, v));
+        const float rim = rim_base * rim_base * rim_base;
+        c = m.base * light + key * (m.specular * spec) + m.rim_color * (m.rim * rim);
+        break;
+    }
+    }
+
+    if (L.point_count) c += point_lights(L, f.shadow, pos, pl_normal, v, albedo, spec_k);
+
+    float fog;
+    if (L.fog_height_falloff > 0.0f) {
+        // Optical depth through density d * exp(-k (y - base)) along the view ray, in closed form.
+        const float k = L.fog_height_falloff;
+        const float kd = k * (pos.y - f.camera_pos.y);
+        const float along = std::fabs(kd) > 1e-4f ? (1.0f - std::exp(-kd)) / kd : 1.0f;
+        fog = std::exp(-L.fog_density * dist * std::exp(-k * (f.camera_pos.y - L.fog_base_height)) * along);
+    } else {
+        fog = std::exp(-dist * L.fog_density);
+    }
+    Vec3 fog_color = L.sky_horizon;
+    if (L.fog_sun_scatter > 0.0f) {
+        float s = max0(-dot(v, key_dir));
+        s *= s;
+        s *= s;
+        s *= s;
+        fog_color += L.key_color * (L.fog_sun_scatter * s);
+    }
+    c = lerp(fog_color, c, fog);
+    return c;
+}
+} // namespace
+
+namespace {
+
+// Pixel whose kMaxSamples samples see more than one triangle (or triangle and sky). Groups the
+// samples by triangle, shades each group once at the centroid of its samples (inside its
+// triangle), and averages the tonemapped results by coverage. Fixed sample order keeps it
+// deterministic. Every triangle edge is resolved this way, including edges inside one smooth mesh:
+// shading is then supersampled where it changes fastest (rim light at silhouettes, the snow line
+// on ridges) and colour edges that follow triangle edges (the checker floor) are smoothed too.
+// Returns the colour and adds the number of shading evaluations to `shaded`.
+TW_NOINLINE u32 resolve_edge_pixel(const ShadeFrame& f, const TriSetup* const* chunk_setups,
+                                   const PointConsts& pc, const u32 (&ids)[kMaxSamples], i32 px, i32 py,
+                                   const u8* lut, u32& shaded) {
+    u32 gid[kMaxSamples], gn[kMaxSamples];
+    i32 gox[kMaxSamples], goy[kMaxSamples];
+    u32 groups = 0;
+    for (u32 s = 0; s < kMaxSamples; ++s) {
+        u32 g = 0;
+        while (g < groups && gid[g] != ids[s]) ++g;
+        if (g == groups) {
+            gid[g] = ids[s];
+            gn[g] = 0;
+            gox[g] = goy[g] = 0;
+            ++groups;
+        }
+        ++gn[g];
+        gox[g] += kSampleOffsets4[s][0];
+        goy[g] += kSampleOffsets4[s][1];
+    }
+    const float exposure = f.lighting.exposure;
+    Vec3 acc{};
+    for (u32 g = 0; g < groups; ++g) {
+        const float inv = 1.0f / float(gn[g] * u32(kSubpixel));
+        const Vec3 c = shade_point(f, chunk_setups, pc, gid[g], float(px) + (0.5f + float(gox[g]) * inv),
+                                   float(py) + (0.5f + float(goy[g]) * inv), px, py);
+        acc += tonemap3(c, exposure) * float(gn[g]);
+        ++shaded;
+    }
+    return quantize(acc * (1.0f / float(kMaxSamples)), lut);
+}
+
+template <u32 kSamples>
+u32 shade_tile_impl(const ShadeFrame& f, const TriSetup* const* chunk_setups,
+                    const u32* const* tile_visibility, u32* color, u32 stride, i32 tile_x0, i32 tile_y0) {
+    const u8* lut = srgb_lut().data();
+    const float exposure = f.lighting.exposure;
+    const PointConsts pc = point_consts(f);
 
     const i32 x_end = std::min(tile_x0 + i32(kTileSize), i32(f.width));
     const i32 y_end = std::min(tile_y0 + i32(kTileSize), i32(f.height));
-    const float inv_w = 2.0f / float(f.width), inv_h = 2.0f / float(f.height);
+    u32 shaded = 0;
 
     for (i32 py = tile_y0; py < y_end; ++py) {
         u32* out_row = color + usize(py) * stride;
-        const float ndc_y = 1.0f - (float(py) + 0.5f) * inv_h;
         for (i32 px = tile_x0; px < x_end; ++px) {
-            const u32 id = tile_visibility[tile_local_index(u32(px - tile_x0), u32(py - tile_y0))];
-            if (id == kNoTriangle) {
-                const float ndc_x = (float(px) + 0.5f) * inv_w - 1.0f;
-                const Vec3 dir = normalize(f.cam_forward + f.cam_right * (ndc_x * f.tan_half_fovy * f.aspect) +
-                                           f.cam_up * (ndc_y * f.tan_half_fovy));
-                out_row[px] = encode(sky_color(f, dir, key_dir), L.exposure, lut);
-                continue;
+            const usize li = tile_local_index(u32(px - tile_x0), u32(py - tile_y0));
+            u32 ids[kMaxSamples];
+            bool uniform = true;
+            for (u32 s = 0; s < kSamples; ++s) {
+                ids[s] = tile_visibility[s][li];
+                uniform &= ids[s] == ids[0];
             }
-
-            const TriSetup& t = chunk_setups[id >> kTriIdLocalBits][id & ((1u << kTriIdLocalBits) - 1)];
-            TW_ASSERT(t.material < L.materials.size());
-            const MaterialDesc& m = materials[t.material];
-            const float fx = float(px) + 0.5f - t.ox;
-            const float fy = float(py) + 0.5f - t.oy;
-            auto plane = [&](const float p[3]) { return p[0] + p[1] * fx + p[2] * fy; };
-            const float w = 1.0f / plane(t.inv_w);
-            const Vec3 n = normalize(Vec3{plane(t.attr[0]), plane(t.attr[1]), plane(t.attr[2])});
-            const Vec3 pos = Vec3{plane(t.attr[3]), plane(t.attr[4]), plane(t.attr[5])} * w;
-            const Vec3 to_eye = f.camera_pos - pos;
-            const float dist = length(to_eye);
-            const Vec3 v = to_eye * (1.0f / dist);
-
-            // Key light after shadowing. The lookup is skipped where the key light cannot contribute
-            // anyway: faces turned away from it (foliage's wrapped diffuse reaches a bit further),
-            // emissive surfaces. Water shades with its own wave normal, so it always looks up.
-            float sun = 1.0f;
-            const float sun_from = m.model == ShadingModel::kFoliage ? -0.4f : 0.0f;
-            if (f.shadow.cascades != 0 && m.model != ShadingModel::kEmissive &&
-                (dot(n, key_dir) > sun_from || m.model == ShadingModel::kWater))
-                sun = sun_visibility(f.shadow, pos, n);
-            const Vec3 key = L.key_color * sun;
-
-            const float n_dot_l = max0(dot(n, key_dir));
-            const float n_dot_f = max0(dot(n, fill_dir));
-            const Vec3 h = normalize(key_dir + v);
-            const float spec = pow64(max0(dot(n, h)));
-            // Ambient occlusion darkens the light standing in for indirect bounce: the sky
-            // hemisphere and the fill. Water reflects the sky instead; emissive is unlit.
-            float ao = 1.0f;
-            if (f.ao.ao && m.model != ShadingModel::kWater && m.model != ShadingModel::kEmissive)
-                ao = ssao_at(f.ao, px, py, w);
-            const Vec3 ambient = lerp(L.ground_ambient, L.sky_zenith, n.y * 0.5f + 0.5f) * ao;
-            const Vec3 fill = L.fill_color * (n_dot_f * ao);
-            const Vec3 light = ambient + key * n_dot_l + fill;
-
-            Vec3 c;
-            Vec3 albedo = m.base; // for point lights
-            Vec3 pl_normal = n;
-            float spec_k = m.specular;
-            switch (m.model) {
-            case ShadingModel::kChecker: {
-                const int cx = static_cast<int>(std::floor(pos.x));
-                const int cz = static_cast<int>(std::floor(pos.z));
-                // Fade pattern contrast with distance to hide minification aliasing (no AA yet).
-                const float contrast = 1.0f - smoothstep(6.0f, 28.0f, dist);
-                const float tone = ((cx ^ cz) & 1) ? 0.5f + 0.25f * contrast : 0.5f - 0.25f * contrast;
-                const Vec3 base = m.base * tone;
-                const float r = std::sqrt(pos.x * pos.x + pos.z * pos.z);
-                // Fake soft shadow under the origin; with real shadows it only darkens the ambient.
-                const float contact = 0.25f + 0.75f * smoothstep(0.3f, 2.6f, r);
-                const float direct = f.shadow.cascades != 0 ? 1.0f : contact;
-                c = base * (ambient * (0.6f + 0.4f * contact) + key * (n_dot_l * direct) + fill) +
-                    key * (m.specular * spec * direct);
-                albedo = base;
-                break;
-            }
-            case ShadingModel::kTerrain: {
-                const float var = 0.5f + 0.5f * std::sin(pos.x * 0.43f + 2.0f * std::sin(pos.z * 0.31f));
-                const Vec3 grass = lerp(Vec3{0.10f, 0.20f, 0.05f}, Vec3{0.24f, 0.30f, 0.08f}, var);
-                const Vec3 rock{0.30f, 0.27f, 0.25f};
-                const Vec3 sand{0.60f, 0.51f, 0.36f};
-                const Vec3 snow{0.86f, 0.89f, 0.93f};
-                Vec3 a = lerp(grass, rock, 1.0f - smoothstep(0.70f, 0.86f, n.y));
-                a = lerp(a, sand, 1.0f - smoothstep(m.param[0] - 0.35f, m.param[0] + 0.35f, pos.y));
-                const float snowy = smoothstep(m.param[1], m.param[1] + 2.5f, pos.y + 3.0f * var) *
-                                    smoothstep(0.55f, 0.75f, n.y);
-                a = lerp(a, snow, snowy);
-                albedo = a * m.base;
-                spec_k = m.specular * snowy;
-                c = albedo * light + key * (spec_k * spec);
-                break;
-            }
-            case ShadingModel::kWater: {
-                const float calm = 1.0f - smoothstep(12.0f, 45.0f, dist); // fade ripples before they alias
-                float sx, sz;
-                water_slope(pos.x, pos.z, L.time, sx, sz);
-                const Vec3 wn = normalize(Vec3{-sx * calm, 1.0f, -sz * calm});
-                const float ndv = max0(dot(wn, v));
-                Vec3 r = wn * (2.0f * dot(wn, v)) - v;
-                r.y = std::fabs(r.y);
-                const Vec3 refl = sky_color(f, normalize(r), key_dir);
-                const float k = 1.0f - ndv;
-                const float k2 = k * k;
-                const float fresnel = m.param[0] + (1.0f - m.param[0]) * k2 * k2 * k;
-                const Vec3 deep =
-                    m.base * (L.sky_zenith + ambient * 0.5f + key * (0.15f * max0(dot(wn, key_dir))));
-                const float glint = pow64(pow64(max0(dot(wn, normalize(key_dir + v)))));
-                c = lerp(deep, refl, fresnel) + key * (m.specular * glint);
-                albedo = m.base * 0.5f;
-                pl_normal = wn;
-                break;
-            }
-            case ShadingModel::kStone: {
-                const float vein = std::sin(pos.x * 2.1f + 3.0f * std::sin(pos.y * 1.3f + pos.z * 1.7f));
-                Vec3 a = m.base * (0.92f + 0.08f * vein);
-                if (m.param[2] > 0.0f && n.y > 0.9f) {
-                    const float dx = pos.x - m.param[0], dz = pos.z - m.param[1];
-                    const float r = std::sqrt(dx * dx + dz * dz);
-                    const float ring = r / m.param[2];
-                    const float ring_i = std::floor(ring);
-                    const float fr = fract(ring);
-                    const float tiles = m.param[3] * std::max(1.0f, ring_i);
-                    const float ang = (std::atan2(dz, dx) * (0.5f / kPi) + 0.5f) * tiles;
-                    const float fa = fract(ang);
-                    const float g_r = std::min(fr, 1.0f - fr) * m.param[2];
-                    const float g_a = std::min(fa, 1.0f - fa) * (2.0f * kPi * r / tiles);
-                    const float g = ring_i < 1.0f ? g_r : std::min(g_r, g_a);
-                    const float fade = 1.0f - smoothstep(8.0f, 30.0f, dist);
-                    const float line = 1.0f - smoothstep(0.015f, 0.04f + dist * 0.002f, g);
-                    // Per-tile tone from a cheap integer hash of (ring, sector).
-                    u32 hsh = u32(ring_i) * 0x9E3779B1u ^ u32(std::floor(ang)) * 0x85EBCA77u;
-                    hsh ^= hsh >> 15;
-                    hsh *= 0x2C1B3C6Du;
-                    hsh ^= hsh >> 12;
-                    const float tone = 0.9f + 0.2f * float(hsh & 1023u) / 1023.0f;
-                    a = a * (1.0f + (tone - 1.0f) * fade) * (1.0f - 0.5f * line * fade);
+            if constexpr (kSamples > 1) {
+                if (!uniform) {
+                    out_row[px] = resolve_edge_pixel(f, chunk_setups, pc, ids, px, py, lut, shaded);
+                    continue;
                 }
-                albedo = a;
-                c = a * light + key * (m.specular * spec);
-                break;
             }
-            case ShadingModel::kFoliage: {
-                const float var = std::sin(pos.x * 1.7f + pos.z * 1.3f) * std::sin(pos.z * 0.9f - pos.x * 0.4f);
-                albedo = m.base * (0.8f + 0.4f * var);
-                const float wrap = max0((dot(n, key_dir) + 0.4f) * (1.0f / 1.4f));
-                c = albedo * (ambient + key * wrap + fill) + key * (m.specular * spec);
-                break;
-            }
-            case ShadingModel::kCrystal: {
-                const float rb = 1.0f - max0(dot(n, v));
-                c = m.base * (light * 0.6f + Vec3{m.param[0], m.param[0], m.param[0]}) +
-                    key * (m.specular * spec) + m.rim_color * (m.rim * rb * rb);
-                break;
-            }
-            case ShadingModel::kEmissive: {
-                const float ndv = max0(dot(n, v));
-                const float core = (ndv * ndv) * (ndv * ndv);
-                c = m.base * (m.param[0] * (0.55f + 0.45f * ndv)) + Vec3{1.0f, 1.0f, 1.0f} * (m.param[1] * core);
-                albedo = Vec3{};
-                spec_k = 0.0f;
-                break;
-            }
-            case ShadingModel::kMatte:
-                c = m.base * light + key * (m.specular * spec);
-                break;
-            case ShadingModel::kMetal:
-            default: {
-                const float rim_base = 1.0f - max0(dot(n, v));
-                const float rim = rim_base * rim_base * rim_base;
-                c = m.base * light + key * (m.specular * spec) + m.rim_color * (m.rim * rim);
-                break;
-            }
-            }
-
-            if (L.point_count) c += point_lights(L, f.shadow, pos, pl_normal, v, albedo, spec_k);
-
-            float fog;
-            if (L.fog_height_falloff > 0.0f) {
-                // Optical depth through density d * exp(-k (y - base)) along the view ray, in closed form.
-                const float k = L.fog_height_falloff;
-                const float kd = k * (pos.y - f.camera_pos.y);
-                const float along = std::fabs(kd) > 1e-4f ? (1.0f - std::exp(-kd)) / kd : 1.0f;
-                fog = std::exp(-L.fog_density * dist * std::exp(-k * (f.camera_pos.y - L.fog_base_height)) * along);
-            } else {
-                fog = std::exp(-dist * L.fog_density);
-            }
-            Vec3 fog_color = L.sky_horizon;
-            if (L.fog_sun_scatter > 0.0f) {
-                float s = max0(-dot(v, key_dir));
-                s *= s;
-                s *= s;
-                s *= s;
-                fog_color += L.key_color * (L.fog_sun_scatter * s);
-            }
-            c = lerp(fog_color, c, fog);
-            out_row[px] = encode(c, L.exposure, lut);
+            // Interior pixel (always, without MSAA): one evaluation at the centre.
+            const Vec3 c =
+                shade_point(f, chunk_setups, pc, ids[0], float(px) + 0.5f, float(py) + 0.5f, px, py);
+            out_row[px] = encode(c, exposure, lut);
+            ++shaded;
         }
     }
+    return shaded;
+}
+
+} // namespace
+
+u32 shade_tile(const ShadeFrame& f, const TriSetup* const* chunk_setups, const u32* const* tile_visibility,
+               u32 samples, u32* color, u32 stride, i32 tile_x0, i32 tile_y0) {
+    TW_ASSERT(samples == 1 || samples == kMaxSamples);
+    return samples == 1
+               ? shade_tile_impl<1>(f, chunk_setups, tile_visibility, color, stride, tile_x0, tile_y0)
+               : shade_tile_impl<kMaxSamples>(f, chunk_setups, tile_visibility, color, stride, tile_x0,
+                                              tile_y0);
 }
 
 } // namespace tw

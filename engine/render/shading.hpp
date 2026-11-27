@@ -204,9 +204,13 @@ inline constexpr u32 kTriIdMaxChunks = 1u << (32 - kTriIdLocalBits);
 inline constexpr u32 make_tri_id(u32 chunk, u32 local) { return (chunk << kTriIdLocalBits) | local; }
 
 // Resolves the visibility buffer of one tile into final sRGB colour.
-// `chunk_setups[chunk]` points at that chunk's TriSetup array. `tile_visibility` is the tile's
-// block-linear visibility (Framebuffer::tile_visibility); `color` is the linear colour plane.
-void shade_tile(const ShadeFrame& frame, const TriSetup* const* chunk_setups, const u32* tile_visibility,
-                u32* color, u32 stride, i32 tile_x0, i32 tile_y0);
+// `chunk_setups[chunk]` points at that chunk's TriSetup array. `tile_visibility[s]` is the tile's
+// block-linear visibility of sample s < samples (Framebuffer::tile_sample_visibility); `color` is
+// the linear colour plane. A pixel whose samples all see one triangle is shaded once at its centre;
+// otherwise once per distinct triangle (at the centroid of its samples), and the tonemapped
+// results are averaged by coverage. Returns the number of shading evaluations.
+u32 shade_tile(const ShadeFrame& frame, const TriSetup* const* chunk_setups,
+               const u32* const* tile_visibility, u32 samples, u32* color, u32 stride, i32 tile_x0,
+               i32 tile_y0);
 
 } // namespace tw

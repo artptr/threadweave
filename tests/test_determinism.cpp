@@ -70,3 +70,21 @@ TW_TEST(sanctuary_determinism_across_thread_counts) {
     TW_EXPECT(colors.size() > 2000);
     TW_EXPECT(covered > a.width() * a.height() / 2);
 }
+
+TW_TEST(msaa_determinism_across_thread_counts) {
+    // 4x MSAA: per-sample planes and the per-pixel resolve must not depend on scheduling either.
+    SanctuaryScene sanctuary;
+    for (int k = 0; k < 2; ++k) {
+        Framebuffer a(320, 180, kMaxSamples), b(320, 180, kMaxSamples), c(320, 180, kMaxSamples),
+            off(320, 180);
+        DemoScene knot;
+        Scene& scene = k == 0 ? static_cast<Scene&>(knot) : sanctuary;
+        const double t = k == 0 ? 1.37 : 7.25;
+        const u64 h1 = render_hash(1, t, a, scene);
+        const u64 h5 = render_hash(5, t, b, scene);
+        const u64 h8 = render_hash(8, t, c, scene);
+        TW_EXPECT(h1 == h5);
+        TW_EXPECT(h1 == h8);
+        TW_EXPECT(h1 != render_hash(4, t, off, scene)); // edges are actually resolved
+    }
+}

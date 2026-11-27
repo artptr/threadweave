@@ -12,6 +12,18 @@ inline constexpr u32 kBlockPixels = kBlockSize * kBlockSize;
 inline constexpr u32 kBlocksPerTileRow = kTileSize / kBlockSize;
 inline constexpr u32 kNoTriangle = 0xFFFFFFFFu;
 
+// Multisample anti-aliasing: coverage and depth are resolved per sample, shading once per distinct
+// triangle per pixel. 4x uses the rotated-grid pattern below; 1 = no MSAA (sample at the centre).
+inline constexpr u32 kMaxSamples = 4;
+// Offsets from the pixel centre in 1/16 pixel (the snapping grid, so per-sample edge functions
+// stay exact integers). Rotated grid: every row and column of the 4x4 sub-grid holds one sample.
+inline constexpr i32 kSampleOffsets4[kMaxSamples][2] = {{-2, -6}, {6, -2}, {-6, 2}, {2, 6}};
+inline constexpr i32 kSampleOffsets1[1][2] = {{0, 0}};
+inline constexpr i32 kSampleMargin4 = 6; // largest |offset| of the 4x pattern, in 1/16 pixel
+inline constexpr const i32 (*sample_offsets(u32 samples))[2] {
+    return samples == 1 ? kSampleOffsets1 : kSampleOffsets4;
+}
+
 // Offset of pixel (lx, ly) inside one block-linear tile (0 <= lx, ly < kTileSize):
 // 8x8 blocks stored contiguously in row-major block order, pixels row-major inside a block.
 // An 8x8 raster block is therefore 64 consecutive elements: one flat, vectorizable loop.
@@ -39,13 +51,17 @@ constexpr u32 tiled_row(u32 y, u32 tiles_x) {
 //             depth test is GREATER
 // visibility: tiled block-linear; id of the triangle covering the pixel, kNoTriangle if none
 //
+// With samples() == 4 depth and visibility above hold sample 0 (so depth_at / visibility_at and
+// SSAO read one representative sample per pixel), samples 1..3 live in extra planes of the same
+// tiled layout, [tile][sample - 1][kTilePixels]; see tile_sample_depth / tile_sample_visibility.
+//
 // Tiles are stored contiguously in row-major tile order, kTilePixels elements each.
 class Framebuffer {
 public:
     Framebuffer() = default;
-    Framebuffer(u32 width, u32 height) { resize(width, height); }
+    Framebuffer(u32 width, u32 height, u32 samples = 1) { resize(width, height, samples); }
 
-    void resize(u32 width, u32 height);
+    void resize(u32 width, u32 height, u32 samples = 1); // samples: 1 or 4
 
     u32 width() const { return width_; }
     u32 height() const { return height_; }
@@ -54,6 +70,7 @@ public:
     u32 tiles_x() const { return stride_ / kTileSize; }
     u32 tiles_y() const { return padded_h_ / kTileSize; }
     u32 tile_count() const { return tiles_x() * tiles_y(); }
+    u32 samples() const { return samples_; }
 
     // Index of pixel (x, y) in the tiled depth / visibility planes.
     usize tiled_index(u32 x, u32 y) const {
@@ -68,6 +85,17 @@ public:
     u32* tile_visibility(u32 tile) { return visibility_.data() + usize(tile) * kTilePixels; }
     const u32* tile_visibility(u32 tile) const { return visibility_.data() + usize(tile) * kTilePixels; }
 
+    // Sample s (< samples()) of a tile; sample 0 is tile_depth / tile_visibility.
+    float* tile_sample_depth(u32 tile, u32 s) {
+        return s == 0 ? tile_depth(tile) : sample_depth_.data() + extra_offset(tile, s);
+    }
+    u32* tile_sample_visibility(u32 tile, u32 s) {
+        return s == 0 ? tile_visibility(tile) : sample_visibility_.data() + extra_offset(tile, s);
+    }
+    const u32* tile_sample_visibility(u32 tile, u32 s) const {
+        return s == 0 ? tile_visibility(tile) : sample_visibility_.data() + extra_offset(tile, s);
+    }
+
     const float* depth() const { return depth_.data(); }         // whole plane, tile after tile
     const u32* visibility() const { return visibility_.data(); } // whole plane, tile after tile
 
@@ -75,10 +103,16 @@ public:
     u32 visibility_at(u32 x, u32 y) const { return visibility_[tiled_index(x, y)]; }
 
 private:
-    u32 width_ = 0, height_ = 0, stride_ = 0, padded_h_ = 0;
+    usize extra_offset(u32 tile, u32 s) const {
+        return (usize(tile) * (samples_ - 1) + (s - 1)) * kTilePixels;
+    }
+
+    u32 width_ = 0, height_ = 0, stride_ = 0, padded_h_ = 0, samples_ = 1;
     AlignedArray<u32> color_;
     AlignedArray<float> depth_;
     AlignedArray<u32> visibility_;
+    AlignedArray<float> sample_depth_;    // samples 1..samples_-1
+    AlignedArray<u32> sample_visibility_; // samples 1..samples_-1
 };
 
 inline constexpr u32 pack_rgb(u32 r, u32 g, u32 b) { return (r << 16) | (g << 8) | b; }

@@ -143,3 +143,62 @@ TW_TEST(tiled_index_is_a_bijection) {
     TW_EXPECT(fb.tiled_index(72, 8) + 63 == fb.tiled_index(79, 15));
     TW_EXPECT(fb.tiled_index(64, 0) == kTilePixels);
 }
+
+TW_TEST(raster_msaa_samples_match_shifted_single_sample) {
+    // Sample s of pixel p lies at p + 0.5 + offset_s / 16, so the 4x coverage of plane s must equal
+    // the 1x coverage of the same triangle moved by -offset_s / 16. Vertices sit on the 1/16 grid,
+    // so the move is exact. Mix of large (block path), small (per-pixel path) and sliver triangles,
+    // including one that covers sample 1 of pixel (20, 20) but no pixel centre at all.
+    struct P {
+        double x, y;
+    };
+    const std::array<P, 3> tris[] = {
+        {{{3.25, 4.0}, {60.5, 9.125}, {21.0, 58.75}}},
+        {{{40.0, 40.0}, {41.5, 40.5}, {40.25, 41.75}}},
+        {{{10.0, 30.0}, {55.0, 31.0}, {10.0, 30.5625}}},
+        {{{20.5 + 6.0 / 16 - 0.125, 20.5 - 2.0 / 16 - 0.125},
+          {20.5 + 6.0 / 16 + 0.125, 20.5 - 2.0 / 16 - 0.0625},
+          {20.5 + 6.0 / 16, 20.5 - 2.0 / 16 + 0.125}}},
+        {{{0.0, 0.0}, {63.9375, 0.0}, {0.0, 63.9375}}},
+    };
+    Framebuffer ms(kSize, kSize, kMaxSamples), one(kSize, kSize);
+    const Viewport vp4 = Viewport::make(kSize, kSize, kMaxSamples), vp1 = Viewport::make(kSize, kSize);
+    int mismatches = 0, sliver_samples = 0;
+    for (usize ti = 0; ti < std::size(tris); ++ti) {
+        float* depth[kMaxSamples];
+        u32* vis[kMaxSamples];
+        for (u32 s = 0; s < kMaxSamples; ++s) {
+            depth[s] = ms.tile_sample_depth(0, s);
+            vis[s] = ms.tile_sample_visibility(0, s);
+            std::fill_n(depth[s], kTilePixels, 0.0f);
+            std::fill_n(vis[s], kTilePixels, kNoTriangle);
+        }
+        const auto& t = tris[ti];
+        // Wound CCW in NDC (y up) either way: culling off.
+        const ClipVertex v[3] = {at_pixel(t[0].x, t[0].y), at_pixel(t[1].x, t[1].y),
+                                 at_pixel(t[2].x, t[2].y)};
+        TriSetup out[kMaxClippedTriangles];
+        const int n = clip_and_setup(v, vp4, false, 0, out);
+        for (int i = 0; i < n; ++i) raster_triangle_samples_in_tile(out[i], 1, 0, 0, kMaxSamples, depth, vis);
+
+        for (u32 s = 0; s < kMaxSamples; ++s) {
+            const double dx = kSampleOffsets4[s][0] / 16.0, dy = kSampleOffsets4[s][1] / 16.0;
+            const ClipVertex w[3] = {at_pixel(t[0].x - dx, t[0].y - dy), at_pixel(t[1].x - dx, t[1].y - dy),
+                                     at_pixel(t[2].x - dx, t[2].y - dy)};
+            std::fill_n(one.tile_depth(0), kTilePixels, 0.0f);
+            std::fill_n(one.tile_visibility(0), kTilePixels, kNoTriangle);
+            const int m = clip_and_setup(w, vp1, false, 0, out);
+            for (int i = 0; i < m; ++i)
+                raster_triangle_in_tile(out[i], 1, 0, 0, one.tile_depth(0), one.tile_visibility(0));
+            for (u32 y = 0; y < kSize; ++y)
+                for (u32 x = 0; x < kSize; ++x) {
+                    const usize li = tile_local_index(x, y);
+                    const bool a = vis[s][li] != kNoTriangle, b = one.tile_visibility(0)[li] != kNoTriangle;
+                    mismatches += a != b;
+                    if (ti == 3) sliver_samples += a;
+                }
+        }
+    }
+    TW_EXPECT(mismatches == 0);
+    TW_EXPECT(sliver_samples == 1);
+}

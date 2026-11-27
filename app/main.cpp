@@ -16,6 +16,7 @@ struct Options {
     bool headless = false;
     bool shadows = true;
     bool ao = true;
+    tw::u32 msaa = 4;
     unsigned threads = 0;
     tw::u32 width = 1280, height = 720;
     tw::u32 frames = 0; // 0 = run until closed (interactive); headless default below
@@ -35,7 +36,8 @@ void usage() {
         "  --save-every K      headless: also save every K-th frame\n"
         "  --scene NAME        %.*s (default sanctuary)\n"
         "  --no-shadows        disable shadow maps (sun and point lights)\n"
-        "  --no-ao             disable screen-space ambient occlusion\n",
+        "  --no-ao             disable screen-space ambient occlusion\n"
+        "  --msaa N            anti-aliasing samples per pixel, 1 or 4 (default 4)\n",
         int(tw::kSceneNames.size()), tw::kSceneNames.data());
 }
 
@@ -50,6 +52,10 @@ bool parse(int argc, char** argv, Options& o) {
         else if (!std::strcmp(a, "--frames") && (v = next())) o.frames = tw::u32(std::strtoul(v, nullptr, 10));
         else if (!std::strcmp(a, "--threads") && (v = next())) o.threads = unsigned(std::strtoul(v, nullptr, 10));
         else if (!std::strcmp(a, "--save-every") && (v = next())) o.save_every = tw::u32(std::strtoul(v, nullptr, 10));
+        else if (!std::strcmp(a, "--msaa") && (v = next())) {
+            o.msaa = tw::u32(std::strtoul(v, nullptr, 10));
+            if (o.msaa != 1 && o.msaa != tw::kMaxSamples) return false;
+        }
         else if (!std::strcmp(a, "--out") && (v = next())) o.out_dir = v;
         else if (!std::strcmp(a, "--scene") && (v = next())) o.scene = v;
         else if (!std::strcmp(a, "--size") && (v = next())) {
@@ -81,7 +87,7 @@ int main(int argc, char** argv) {
 
     tw::JobSystem jobs(opt.threads);
     tw::Pipeline pipeline(jobs);
-    tw::Framebuffer fb(opt.width, opt.height);
+    tw::Framebuffer fb(opt.width, opt.height, opt.msaa);
     std::unique_ptr<tw::Scene> scene_ptr = tw::make_scene(opt.scene);
     if (!scene_ptr) {
         std::printf("unknown scene '%s'\n", opt.scene.c_str());
@@ -100,8 +106,8 @@ int main(int argc, char** argv) {
         presenter = tw::make_headless_presenter(opt.out_dir, opt.save_every, opt.frames);
     }
 
-    std::printf("threadweave %ux%u, %u threads, %s, scene %s\n", opt.width, opt.height, jobs.thread_count(),
-                opt.headless ? "headless" : "window", opt.scene.c_str());
+    std::printf("threadweave %ux%u, %u threads, %s, scene %s, msaa %ux\n", opt.width, opt.height,
+                jobs.thread_count(), opt.headless ? "headless" : "window", opt.scene.c_str(), opt.msaa);
 
     const double start = tw::now_seconds();
     double sum_ms = 0, sum_xform = 0, sum_shadow = 0, sum_setup = 0, sum_raster = 0, sum_ao = 0;

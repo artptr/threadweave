@@ -4,8 +4,10 @@
 
 namespace tw {
 
-void Framebuffer::resize(u32 width, u32 height) {
+void Framebuffer::resize(u32 width, u32 height, u32 samples) {
     TW_CHECK(width > 0 && height > 0 && width <= 8192 && height <= 8192);
+    TW_CHECK(samples == 1 || samples == kMaxSamples);
+    samples_ = samples;
     width_ = width;
     height_ = height;
     stride_ = (width + kTileSize - 1) / kTileSize * kTileSize;
@@ -17,6 +19,10 @@ void Framebuffer::resize(u32 width, u32 height) {
     color_.fill(0);
     depth_.fill(0.0f);
     visibility_.fill(kNoTriangle);
+    sample_depth_.resize(n * (samples - 1));
+    sample_visibility_.resize(n * (samples - 1));
+    sample_depth_.fill(0.0f);
+    sample_visibility_.fill(kNoTriangle);
 }
 
 } // namespace tw

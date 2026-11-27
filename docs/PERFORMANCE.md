@@ -222,3 +222,52 @@ upsample in shading +4 ms (4 taps and two divides per pixel). The AO passes scal
 of the tile stage (6.8× at 8 threads). `vecreport`: the sample-offset and occlusion-term loops of
 `ssao_tile` vectorize (width 4, the sum keeps its order); the blur does not (FP reduction).
 Follow-ups in ROADMAP.
+
+### 2026-11-27 — 4x MSAA
+
+4x rotated-grid MSAA in the visibility buffer (see ARCHITECTURE 3d), on by default in the app
+and `tw_bench` (`--msaa 1|4`). Raster writes four sample planes; shading evaluates a pixel once
+when its four samples see one triangle, otherwise once per distinct triangle at the centroid of
+its samples, and averages after tonemapping. `tw_bench` gained `--msaa` and a `shade/px` column
+(shading evaluations per pixel). With `--msaa 1` both scenes' last-frame hashes are identical to
+the previous commit.
+
+`headless` preset, 150 frames after 20 warmup, all runs back to back in one session. "before" =
+previous commit, "1x" = `--msaa 1`, "4x" = default.
+
+Sanctuary (frame ms):
+
+| threads | before | 1x     | 4x     | rast cpu (1x → 4x) | shade cpu (1x → 4x) | shade/px | fps 4x |
+|--------:|-------:|-------:|-------:|-------------------:|--------------------:|---------:|-------:|
+| 1       | 126.98 | 130.69 | 169.10 | 5.96 → 22.22       | 78.93 → 100.50      | 1.203    | 5.9    |
+| 4       | 35.41  | 36.07  | 46.35  | 6.60 → 23.99       | 80.36 → 102.73      | 1.203    | 21.6   |
+| 8       | 19.22  | 19.83  | 24.77  | 7.30 → 25.08       | 83.17 → 105.69      | 1.203    | 40.4   |
+| 10      | 19.30  | 19.29  | 24.51  | 8.33 → 29.79       | 98.10 → 128.38      | 1.203    | 40.8   |
+
+Knot (frame ms):
+
+| threads | before | 1x    | 4x    | rast cpu (1x → 4x) | shade cpu (1x → 4x) | shade/px | fps 4x |
+|--------:|-------:|------:|------:|-------------------:|--------------------:|---------:|-------:|
+| 1       | 67.86  | 68.87 | 90.37 | 3.41 → 14.36       | 41.24 → 51.39       | 1.136    | 11.1   |
+| 4       | 18.78  | 18.61 | 23.95 | 3.77 → 14.76       | 42.05 → 50.93       | 1.136    | 41.8   |
+| 8       | 10.53  | 10.45 | 13.33 | 3.93 → 15.68       | 42.15 → 52.70       | 1.136    | 75.0   |
+| 10      | 10.08  | 10.95 | 13.07 | 4.63 → 18.13       | 51.62 → 61.52       | 1.136    | 76.5   |
+
+4x MSAA costs +25% frame time on sanctuary at 8 threads (19.8 → 24.8 ms) and +28% on knot.
+Single-thread sanctuary: raster CPU ×3.7 (+16.3 ms; four 64-trip kernels per block, the block
+setup is shared), shading +21.6 ms (+27%) for 20% more evaluations: edge pixels also pay for the
+grouping, a second triangle's cold setup and the float resolve. Setup +0.3 ms (wider bboxes).
+The extra work scales like the rest of the tile stage (6.8× at 8 threads). `vecreport`: the
+8×8 block kernel still vectorizes at width 4 in both variants.
+
+The 1x path renders the same pixels but its shade CPU reads +3–4% (75.7 → 78.9 single-thread,
+reproduced across alternating runs); the shading body moved into a function shared with the edge
+resolve. Frame time at 8–10 threads is within noise.
+
+Rejected: shading same-surface edge pixels once. Merging sample groups whose triangles share the
+material, view depth (within 1%) and interpolated normal (within ~10°) cut sanctuary to 1.04
+evaluations/px and 23.4 ms at 8 threads (−7%; knot unchanged at 8 threads), but visibly
+re-aliased the knot's rim light, snow lines on the ridges and the checker floor, whose colour
+edges follow triangle edges. Tolerances tight enough to keep the rim and snow (0.3%, ~0.6°)
+gave 1.08 evaluations/px and still merged the coplanar checker floor; limiting merges to small
+triangles (≤ 8 px) kept the floor but saved nothing (1.19). Exact per-triangle resolve stays.

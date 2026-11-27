@@ -24,8 +24,11 @@ struct Viewport {
     // Guard band half-extent in NDC units. Triangles inside it skip clipping entirely; it bounds
     // snapped coordinates so 64-bit edge functions can never overflow.
     float guard_x = 1.0f, guard_y = 1.0f;
+    // Largest |sample offset| from the pixel centre, in 1/16 pixel (0: one sample at the centre).
+    // The setup's pixel bbox is widened by it so triangles covering only off-centre samples stay.
+    i32 sample_margin = 0;
 
-    static Viewport make(u32 width, u32 height);
+    static Viewport make(u32 width, u32 height, u32 samples = 1);
 };
 
 // Edge functions, pixel bbox and depth plane: everything a depth-only pass (shadow maps) needs.
@@ -33,9 +36,11 @@ struct Viewport {
 // centre, with the top-left fill rule folded into c (pixel covered iff all E >= 0).
 // Float planes are evaluated relative to (ox, oy): v = p[0] + p[1]*(x - ox) + p[2]*(y - oy)
 // at pixel centres x = px + 0.5, y = py + 0.5.
+// a and b are multiples of kSubpixel, so moving the sample point by whole 1/16-pixel steps
+// (MSAA sample offsets) keeps E an exact integer.
 struct DepthSetup {
     i64 a[3], b[3], c[3];
-    i32 min_x, min_y, max_x, max_y; // inclusive pixel bbox, clamped to the viewport
+    i32 min_x, min_y, max_x, max_y; // inclusive pixel bbox, clamped to the viewport (with margin)
     float ox, oy;
     float z[3];                     // NDC depth (reverse-Z), linear in screen space
 };
@@ -58,8 +63,8 @@ int clip_and_setup(const ClipVertex tri[3], const Viewport& vp, bool cull_backfa
 int clip_and_setup_depth(const ClipVertex tri[3], const Viewport& vp, bool cull_backfaces, DepthSetup* out);
 
 // Conservative test: false only if the triangle cannot cover any pixel centre in the square
-// [px0, px0 + extent) x [py0, py0 + extent).
-bool triangle_may_cover(const DepthSetup& t, i32 px0, i32 py0, i32 extent);
+// [px0, px0 + extent) x [py0, py0 + extent), or any sample within `sample_margin` sub-pixels of one.
+bool triangle_may_cover(const DepthSetup& t, i32 px0, i32 py0, i32 extent, i32 sample_margin = 0);
 
 // Rasterizes one triangle into the tile whose top-left pixel is (tile_x0, tile_y0): depth test
 // GREATER (reverse-Z), writes depth and `id` for every covered pixel that passes.
@@ -67,6 +72,12 @@ bool triangle_may_cover(const DepthSetup& t, i32 px0, i32 py0, i32 extent);
 // layout (see tile_local_index / Framebuffer::tile_depth). Processes whole 8x8 blocks.
 void raster_triangle_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float* tile_depth,
                              u32* tile_visibility);
+
+// Multisampled variant: `samples` (1 or kMaxSamples) planes per tile, sample s at the pixel centre
+// plus sample_offsets(samples)[s] / 16. Same exact edge functions and depth expression per sample
+// as the single-sample path (samples == 1 gives identical output). Planes are block-linear tiles.
+void raster_triangle_samples_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, u32 samples,
+                                     float* const* tile_depth, u32* const* tile_visibility);
 
 // Depth-only variant (shadow maps): depth test GREATER, writes depth only.
 void raster_depth_in_tile(const DepthSetup& t, i32 tile_x0, i32 tile_y0, float* tile_depth);

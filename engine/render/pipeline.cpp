@@ -96,7 +96,8 @@ void Pipeline::render(std::span<const MeshInstance> instances, const Camera& cam
     }
 
     sw.reset();
-    setup_and_bin(instances, Viewport::make(fb.width(), fb.height()), fb.tiles_x(), fb.tile_count());
+    setup_and_bin(instances, Viewport::make(fb.width(), fb.height(), fb.samples()), fb.tiles_x(),
+                  fb.tile_count());
     stats_.setup_ms = sw.elapsed_ms();
 
     ShadeFrame shade;
@@ -206,7 +207,7 @@ void Pipeline::setup_and_bin(std::span<const MeshInstance> instances, const View
                 for (i32 ty = ty0; ty <= ty1; ++ty)
                     for (i32 tx = tx0; tx <= tx1; ++tx) {
                         if (!single && !triangle_may_cover(ts, tx * i32(kTileSize), ty * i32(kTileSize),
-                                                           i32(kTileSize)))
+                                                           i32(kTileSize), vp.sample_margin))
                             continue;
                         bins[usize(ty) * tiles_x + usize(tx)].push_back(local);
                     }
@@ -522,30 +523,41 @@ void Pipeline::raster_and_shade(Framebuffer& fb, ShadeFrame& shade, const Camera
     const u32 tiles_x = fb.tiles_x();
     const u32 tiles = fb.tile_count();
     const u32 stride = fb.stride();
+    const u32 samples = fb.samples();
     u32* color = fb.color();
     tile_cpu_ms_.resize(usize(tiles) * 3);
+    tile_shaded_.resize(tiles);
     double* tile_cpu_ms = tile_cpu_ms_.data();
+    u32* tile_shaded = tile_shaded_.data();
 
     auto raster_tile = [&](u32 tile) {
         const i32 x0 = i32(tile % tiles_x * kTileSize);
         const i32 y0 = i32(tile / tiles_x * kTileSize);
-        float* depth = fb.tile_depth(tile); // block-linear, kTilePixels contiguous
-        u32* vis = fb.tile_visibility(tile);
+        // Block-linear, kTilePixels contiguous per sample plane.
+        float* depth[kMaxSamples];
+        u32* vis[kMaxSamples];
         Stopwatch sw;
-        std::fill_n(depth, kTilePixels, 0.0f);
-        std::fill_n(vis, kTilePixels, kNoTriangle);
+        for (u32 s = 0; s < samples; ++s) {
+            depth[s] = fb.tile_sample_depth(tile, s);
+            vis[s] = fb.tile_sample_visibility(tile, s);
+            std::fill_n(depth[s], kTilePixels, 0.0f);
+            std::fill_n(vis[s], kTilePixels, kNoTriangle);
+        }
         for (u32 c = 0; c < chunks_; ++c) {
             const std::vector<u32>& bin = bins_[usize(c) * tiles + tile];
             const TriSetup* setups = chunk_ptrs_[c];
             for (const u32 local : bin)
-                raster_triangle_in_tile(setups[local], make_tri_id(c, local), x0, y0, depth, vis);
+                raster_triangle_samples_in_tile(setups[local], make_tri_id(c, local), x0, y0, samples, depth,
+                                                vis);
         }
         tile_cpu_ms[usize(tile) * 3] = sw.elapsed_ms();
     };
     auto shade_one = [&](u32 tile) {
+        const u32* vis[kMaxSamples];
+        for (u32 s = 0; s < samples; ++s) vis[s] = fb.tile_sample_visibility(tile, s);
         Stopwatch sw;
-        shade_tile(shade, chunk_ptrs_.data(), fb.tile_visibility(tile), color, stride,
-                   i32(tile % tiles_x * kTileSize), i32(tile / tiles_x * kTileSize));
+        tile_shaded[tile] = shade_tile(shade, chunk_ptrs_.data(), vis, samples, color, stride,
+                                       i32(tile % tiles_x * kTileSize), i32(tile / tiles_x * kTileSize));
         tile_cpu_ms[usize(tile) * 3 + 1] = sw.elapsed_ms();
     };
 
@@ -606,6 +618,7 @@ void Pipeline::raster_and_shade(Framebuffer& fb, ShadeFrame& shade, const Camera
         stats_.raster_cpu_ms += tile_cpu_ms[usize(t) * 3];
         stats_.shade_cpu_ms += tile_cpu_ms[usize(t) * 3 + 1];
         stats_.ao_cpu_ms += tile_cpu_ms[usize(t) * 3 + 2];
+        stats_.shaded_points += tile_shaded[t];
     }
 }
 

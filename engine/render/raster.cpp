@@ -9,8 +9,9 @@
 
 namespace tw {
 
-Viewport Viewport::make(u32 width, u32 height) {
+Viewport Viewport::make(u32 width, u32 height, u32 samples) {
     Viewport vp;
+    vp.sample_margin = samples > 1 ? kSampleMargin4 : 0;
     vp.width = width;
     vp.height = height;
     // Keep snapped coordinates within roughly +-8k pixels of the screen. With 4 sub-pixel bits
@@ -83,11 +84,13 @@ bool setup_triangle(const ClipVertex* const in[3], const Viewport& vp, bool cull
         return false;
     }
 
-    // Pixel bbox: pixel p is a candidate iff its centre (p*16 + 8) lies inside [min, max].
-    const i32 min_x = (std::min({X[0], X[1], X[2]}) - kSubpixel / 2 + kSubpixel - 1) >> kSubpixelBits;
-    const i32 min_y = (std::min({Y[0], Y[1], Y[2]}) - kSubpixel / 2 + kSubpixel - 1) >> kSubpixelBits;
-    const i32 max_x = (std::max({X[0], X[1], X[2]}) - kSubpixel / 2) >> kSubpixelBits;
-    const i32 max_y = (std::max({Y[0], Y[1], Y[2]}) - kSubpixel / 2) >> kSubpixelBits;
+    // Pixel bbox: pixel p is a candidate iff some sample point within the margin of its centre
+    // (p*16 + 8 +- margin) lies inside [min, max].
+    const i32 lo_off = kSubpixel / 2 + vp.sample_margin, hi_off = kSubpixel / 2 - vp.sample_margin;
+    const i32 min_x = (std::min({X[0], X[1], X[2]}) - lo_off + kSubpixel - 1) >> kSubpixelBits;
+    const i32 min_y = (std::min({Y[0], Y[1], Y[2]}) - lo_off + kSubpixel - 1) >> kSubpixelBits;
+    const i32 max_x = (std::max({X[0], X[1], X[2]}) - hi_off) >> kSubpixelBits;
+    const i32 max_y = (std::max({Y[0], Y[1], Y[2]}) - hi_off) >> kSubpixelBits;
     t.min_x = std::max(min_x, 0);
     t.min_y = std::max(min_y, 0);
     t.max_x = std::min(max_x, i32(vp.width) - 1);
@@ -193,11 +196,14 @@ int clip_and_setup_depth(const ClipVertex tri[3], const Viewport& vp, bool cull_
     return clip_and_setup_impl(tri, vp, cull_backfaces, 0u, out);
 }
 
-bool triangle_may_cover(const DepthSetup& t, i32 px0, i32 py0, i32 extent) {
+bool triangle_may_cover(const DepthSetup& t, i32 px0, i32 py0, i32 extent, i32 sample_margin) {
     const i64 span = extent - 1;
     for (int k = 0; k < 3; ++k) {
         const i64 e = t.a[k] * px0 + t.b[k] * py0 + t.c[k];
-        const i64 e_max = e + std::max<i64>(t.a[k], 0) * span + std::max<i64>(t.b[k], 0) * span;
+        // a, b are per pixel (16x per sub-pixel step): a sample `margin` sub-pixels away adds at
+        // most (|a| + |b|) / 16 * margin.
+        const i64 reach = (std::abs(t.a[k]) + std::abs(t.b[k])) / kSubpixel * sample_margin;
+        const i64 e_max = e + std::max<i64>(t.a[k], 0) * span + std::max<i64>(t.b[k], 0) * span + reach;
         if (e_max < 0) return false;
     }
     return true;
@@ -216,13 +222,12 @@ struct BlockEdges {
 // a fixed trip count, 32-bit lanes and branch-free selects: compilers auto-vectorize it at full
 // width. kEdgeTest=false is the trivially-accepted fast path (block fully inside the triangle).
 // kWriteId=false is the depth-only variant (shadow maps); `vis` is unused then.
+// z_block is the depth at the block's first sample point.
 template <bool kEdgeTest, bool kWriteId>
-TW_FORCEINLINE void raster_block(const DepthSetup& t, u32 id, i32 bx, i32 by, const BlockEdges& be,
+TW_FORCEINLINE void raster_block(float z_block, float dzdx, float dzdy, u32 id, const BlockEdges& be,
                                  float* TW_RESTRICT d, u32* TW_RESTRICT vis) {
     // Copy everything into locals: stores through `vis` (u32) may legally alias i32 fields of `be`,
     // which would force reloads every iteration and block vectorization.
-    const float z_block = t.z[0] + t.z[1] * (float(bx) + 0.5f - t.ox) + t.z[2] * (float(by) + 0.5f - t.oy);
-    const float dzdx = t.z[1], dzdy = t.z[2];
     const i32 a0 = be.a[0], a1 = be.a[1], a2 = be.a[2];
     const i32 b0 = be.b[0], b1 = be.b[1], b2 = be.b[2];
     const i32 c0 = be.e[0], c1 = be.e[1], c2 = be.e[2];
@@ -246,15 +251,28 @@ TW_FORCEINLINE void raster_block(const DepthSetup& t, u32 id, i32 bx, i32 by, co
     }
 }
 
-template <bool kWriteId>
-void raster_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float* tile_depth,
-                    u32* tile_visibility) {
+// Rasterizes into kSamples planes; sample s is offset (offs[s][0], offs[s][1]) / 16 pixel from the
+// pixel centre. Per sample the edge constants shift by exact integers and the depth plane is
+// evaluated at the shifted point; kSamples == 1 with a zero offset is the plain pixel-centre path.
+template <bool kWriteId, u32 kSamples>
+void raster_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float* const* tile_depth,
+                    u32* const* tile_visibility, const i32 (*offs)[2]) {
     constexpr i32 kBlock = i32(kBlockSize);
     constexpr i32 kSpan = kBlock - 1;
     const i32 x_begin = std::max(t.min_x, tile_x0) & ~(kBlock - 1);
     const i32 y_begin = std::max(t.min_y, tile_y0) & ~(kBlock - 1);
     const i32 x_end = std::min(t.max_x, tile_x0 + i32(kTileSize) - 1);
     const i32 y_end = std::min(t.max_y, tile_y0 + i32(kTileSize) - 1);
+
+    // Per-sample shift of each edge constant and the sample point relative to the pixel corner.
+    i64 dc[kSamples][3];
+    float sx[kSamples], sy[kSamples];
+    for (u32 s = 0; s < kSamples; ++s) {
+        for (int k = 0; k < 3; ++k)
+            dc[s][k] = t.a[k] / kSubpixel * offs[s][0] + t.b[k] / kSubpixel * offs[s][1];
+        sx[s] = 0.5f + float(offs[s][0]) / float(kSubpixel); // exact: multiples of 1/16
+        sy[s] = 0.5f + float(offs[s][1]) / float(kSubpixel);
+    }
 
     // Small triangles (common in shadow maps and in the distance) cover only a few pixels: test
     // those pixels directly instead of running whole 8x8 blocks. Same exact edge functions and
@@ -263,17 +281,21 @@ void raster_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float
     if (x_end - px_begin < 3 && y_end - py_begin < 3) {
         for (i32 py = py_begin; py <= y_end; ++py)
             for (i32 px = px_begin; px <= x_end; ++px) {
-                bool inside = true;
-                for (int k = 0; k < 3; ++k) inside &= t.a[k] * px + t.b[k] * py + t.c[k] >= 0;
-                if (!inside) continue;
+                i64 e[3];
+                for (int k = 0; k < 3; ++k) e[k] = t.a[k] * px + t.b[k] * py + t.c[k];
                 const i32 bx = px & ~(kBlock - 1), by = py & ~(kBlock - 1);
-                const float z_block =
-                    t.z[0] + t.z[1] * (float(bx) + 0.5f - t.ox) + t.z[2] * (float(by) + 0.5f - t.oy);
-                const float z = z_block + t.z[1] * float(px - bx) + t.z[2] * float(py - by);
                 const usize i = tile_local_index(u32(px - tile_x0), u32(py - tile_y0));
-                if (z > tile_depth[i]) {
-                    tile_depth[i] = z;
-                    if constexpr (kWriteId) tile_visibility[i] = id;
+                for (u32 s = 0; s < kSamples; ++s) {
+                    bool inside = true;
+                    for (int k = 0; k < 3; ++k) inside &= e[k] + dc[s][k] >= 0;
+                    if (!inside) continue;
+                    const float z_block =
+                        t.z[0] + t.z[1] * (float(bx) + sx[s] - t.ox) + t.z[2] * (float(by) + sy[s] - t.oy);
+                    const float z = z_block + t.z[1] * float(px - bx) + t.z[2] * float(py - by);
+                    if (z > tile_depth[s][i]) {
+                        tile_depth[s][i] = z;
+                        if constexpr (kWriteId) tile_visibility[s][i] = id;
+                    }
                 }
             }
         return;
@@ -281,27 +303,34 @@ void raster_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float
 
     for (i32 by = y_begin; by <= y_end; by += kBlock) {
         for (i32 bx = x_begin; bx <= x_end; bx += kBlock) {
-            BlockEdges be{};
-            bool reject = false, accept = true;
-            for (int k = 0; k < 3; ++k) {
-                const i64 e = t.a[k] * bx + t.b[k] * by + t.c[k];
-                const i64 lo = e + std::min<i64>(t.a[k], 0) * kSpan + std::min<i64>(t.b[k], 0) * kSpan;
-                const i64 hi = e + std::max<i64>(t.a[k], 0) * kSpan + std::max<i64>(t.b[k], 0) * kSpan;
-                reject |= hi < 0;
-                accept &= lo >= 0;
-                if (lo < 0) { // edge crosses the block (if not rejected): keep it, it fits in int32
-                    be.e[k] = i32(e);
-                    be.a[k] = i32(t.a[k]);
-                    be.b[k] = i32(t.b[k]);
-                } // else: edge passes everywhere in the block; zero coefficients always pass
-            }
-            if (reject) continue;
+            i64 e[3];
+            for (int k = 0; k < 3; ++k) e[k] = t.a[k] * bx + t.b[k] * by + t.c[k];
             const usize block = tile_local_index(u32(bx - tile_x0), u32(by - tile_y0));
-            u32* vis = kWriteId ? tile_visibility + block : nullptr;
-            if (accept)
-                raster_block<false, kWriteId>(t, id, bx, by, be, tile_depth + block, vis);
-            else
-                raster_block<true, kWriteId>(t, id, bx, by, be, tile_depth + block, vis);
+            for (u32 s = 0; s < kSamples; ++s) {
+                BlockEdges be{};
+                bool reject = false, accept = true;
+                for (int k = 0; k < 3; ++k) {
+                    const i64 es = e[k] + dc[s][k];
+                    const i64 lo = es + std::min<i64>(t.a[k], 0) * kSpan + std::min<i64>(t.b[k], 0) * kSpan;
+                    const i64 hi = es + std::max<i64>(t.a[k], 0) * kSpan + std::max<i64>(t.b[k], 0) * kSpan;
+                    reject |= hi < 0;
+                    accept &= lo >= 0;
+                    if (lo < 0) { // edge crosses the block (if not rejected): keep it, it fits in int32
+                        be.e[k] = i32(es);
+                        be.a[k] = i32(t.a[k]);
+                        be.b[k] = i32(t.b[k]);
+                    } // else: edge passes everywhere in the block; zero coefficients always pass
+                }
+                if (reject) continue;
+                const float z_block =
+                    t.z[0] + t.z[1] * (float(bx) + sx[s] - t.ox) + t.z[2] * (float(by) + sy[s] - t.oy);
+                u32* vis = kWriteId ? tile_visibility[s] + block : nullptr;
+                if (accept)
+                    raster_block<false, kWriteId>(z_block, t.z[1], t.z[2], id, be, tile_depth[s] + block,
+                                                  vis);
+                else
+                    raster_block<true, kWriteId>(z_block, t.z[1], t.z[2], id, be, tile_depth[s] + block, vis);
+            }
         }
     }
 }
@@ -310,11 +339,21 @@ void raster_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float
 
 void raster_triangle_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float* tile_depth,
                              u32* tile_visibility) {
-    raster_in_tile<true>(t, id, tile_x0, tile_y0, tile_depth, tile_visibility);
+    raster_in_tile<true, 1>(t, id, tile_x0, tile_y0, &tile_depth, &tile_visibility, kSampleOffsets1);
+}
+
+void raster_triangle_samples_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, u32 samples,
+                                     float* const* tile_depth, u32* const* tile_visibility) {
+    if (samples == 1)
+        raster_in_tile<true, 1>(t, id, tile_x0, tile_y0, tile_depth, tile_visibility, kSampleOffsets1);
+    else
+        raster_in_tile<true, kMaxSamples>(t, id, tile_x0, tile_y0, tile_depth, tile_visibility,
+                                          kSampleOffsets4);
 }
 
 void raster_depth_in_tile(const DepthSetup& t, i32 tile_x0, i32 tile_y0, float* tile_depth) {
-    raster_in_tile<false>(t, 0, tile_x0, tile_y0, tile_depth, nullptr);
+    u32* no_vis = nullptr;
+    raster_in_tile<false, 1>(t, 0, tile_x0, tile_y0, &tile_depth, &no_vis, kSampleOffsets1);
 }
 
 } // namespace tw

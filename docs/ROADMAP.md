@@ -21,7 +21,13 @@ presenters, tests (fill rule, clipping, determinism), benchmark, CI.
 - [ ] Shadow cost: shade PCF in SoA packets, skip shadow tiles/cascades no receiver samples,
       per-cascade caster culling (clusters), cheaper far cascades (lower resolution)
 - [x] Point-light shadows: cube maps for the sanctuary orbs, shadow proxies for dense casters
-- [ ] Anti-aliasing: 4× MSAA in the visibility buffer, or temporal AA with jittered projection
+- [x] Anti-aliasing: 4× rotated-grid MSAA in the visibility buffer (exact per-sample coverage,
+      shading once per triangle per pixel at the sample centroid, resolve after tonemapping)
+- [ ] MSAA cost: one pass over a block for all four samples (shared depth/edge stepping),
+      cheaper edge pixels (shade groups in a packet), merge same-surface edges for large coplanar
+      triangles only where shading is provably continuous
+- [ ] Shading anti-aliasing: filtered procedural patterns (checker, tiles) from screen-space
+      derivatives of the attribute planes; temporal AA on top of MSAA for specular sparkle
 - [x] Screen-space ambient occlusion from the depth plane: half resolution, normals from the
       visibility buffer, 4×4 interleaved spiral + exact-period depth-aware blur, bilateral upsample
 - [ ] SSAO cost: blur in two separable passes or share it with the upsample, vectorize the blur

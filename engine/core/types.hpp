@@ -35,3 +35,11 @@ inline constexpr usize kCacheLine = 64;
 #else
 #define TW_FORCEINLINE inline
 #endif
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define TW_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define TW_NOINLINE __attribute__((noinline))
+#else
+#define TW_NOINLINE
+#endif
