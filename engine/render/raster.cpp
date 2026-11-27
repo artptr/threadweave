@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <type_traits>
 #include <utility>
 
 namespace tw {
@@ -54,8 +55,9 @@ TW_FORCEINLINE void make_plane(float out[3], float f0, float f1, float f2, float
     out[2] = (d2 * ex1 - d1 * ex2) * inv_det;
 }
 
+template <class Setup>
 bool setup_triangle(const ClipVertex* const in[3], const Viewport& vp, bool cull_backfaces, u32 material,
-                    TriSetup& t) {
+                    Setup& t) {
     const ClipVertex* v[3] = {in[0], in[1], in[2]};
     float inv_w[3];
     i32 X[3], Y[3];
@@ -114,18 +116,21 @@ bool setup_triangle(const ClipVertex* const in[3], const Viewport& vp, bool cull
     t.ox = sx0;
     t.oy = sy0;
     make_plane(t.z, v[0]->z * inv_w[0], v[1]->z * inv_w[1], v[2]->z * inv_w[2], ex1, ey1, ex2, ey2, inv_det);
-    make_plane(t.inv_w, inv_w[0], inv_w[1], inv_w[2], ex1, ey1, ex2, ey2, inv_det);
-    for (int i = 0; i < kAttrCount; ++i)
-        make_plane(t.attr[i], v[0]->attr[i] * inv_w[0], v[1]->attr[i] * inv_w[1], v[2]->attr[i] * inv_w[2], ex1,
-                   ey1, ex2, ey2, inv_det);
-    t.material = material;
+    if constexpr (std::is_same_v<Setup, TriSetup>) {
+        make_plane(t.inv_w, inv_w[0], inv_w[1], inv_w[2], ex1, ey1, ex2, ey2, inv_det);
+        for (int i = 0; i < kAttrCount; ++i)
+            make_plane(t.attr[i], v[0]->attr[i] * inv_w[0], v[1]->attr[i] * inv_w[1],
+                       v[2]->attr[i] * inv_w[2], ex1, ey1, ex2, ey2, inv_det);
+        t.material = material;
+    } else {
+        (void)material;
+    }
     return true;
 }
 
-} // namespace
-
-int clip_and_setup(const ClipVertex tri[3], const Viewport& vp, bool cull_backfaces, u32 material,
-                   TriSetup* out) {
+template <class Setup>
+int clip_and_setup_impl(const ClipVertex tri[3], const Viewport& vp, bool cull_backfaces, u32 material,
+                        Setup* out) {
     const float gx = vp.guard_x, gy = vp.guard_y;
 
     // Trivial reject against the real view frustum (not the guard band).
@@ -177,7 +182,18 @@ int clip_and_setup(const ClipVertex tri[3], const Viewport& vp, bool cull_backfa
     return count;
 }
 
-bool triangle_may_cover(const TriSetup& t, i32 px0, i32 py0, i32 extent) {
+} // namespace
+
+int clip_and_setup(const ClipVertex tri[3], const Viewport& vp, bool cull_backfaces, u32 material,
+                   TriSetup* out) {
+    return clip_and_setup_impl(tri, vp, cull_backfaces, material, out);
+}
+
+int clip_and_setup_depth(const ClipVertex tri[3], const Viewport& vp, bool cull_backfaces, DepthSetup* out) {
+    return clip_and_setup_impl(tri, vp, cull_backfaces, 0u, out);
+}
+
+bool triangle_may_cover(const DepthSetup& t, i32 px0, i32 py0, i32 extent) {
     const i64 span = extent - 1;
     for (int k = 0; k < 3; ++k) {
         const i64 e = t.a[k] * px0 + t.b[k] * py0 + t.c[k];
@@ -199,8 +215,9 @@ struct BlockEdges {
 // One 8x8 block, stored as 64 consecutive elements (block-linear tile layout). One flat loop with
 // a fixed trip count, 32-bit lanes and branch-free selects: compilers auto-vectorize it at full
 // width. kEdgeTest=false is the trivially-accepted fast path (block fully inside the triangle).
-template <bool kEdgeTest>
-TW_FORCEINLINE void raster_block(const TriSetup& t, u32 id, i32 bx, i32 by, const BlockEdges& be,
+// kWriteId=false is the depth-only variant (shadow maps); `vis` is unused then.
+template <bool kEdgeTest, bool kWriteId>
+TW_FORCEINLINE void raster_block(const DepthSetup& t, u32 id, i32 bx, i32 by, const BlockEdges& be,
                                  float* TW_RESTRICT d, u32* TW_RESTRICT vis) {
     // Copy everything into locals: stores through `vis` (u32) may legally alias i32 fields of `be`,
     // which would force reloads every iteration and block vectorization.
@@ -216,21 +233,22 @@ TW_FORCEINLINE void raster_block(const TriSetup& t, u32 id, i32 bx, i32 by, cons
         // Unconditional loads first: `pass ? id : vis[i]` would otherwise become a branch around a
         // conditional load, which defeats vectorization.
         const float old_z = d[i];
-        const u32 old_id = vis[i];
         bool pass = z > old_z;
         if constexpr (kEdgeTest) {
             const i32 inside = (c0 + a0 * x + b0 * y) | (c1 + a1 * x + b1 * y) | (c2 + a2 * x + b2 * y);
             pass = pass & (inside >= 0);
         }
         d[i] = pass ? z : old_z;
-        vis[i] = pass ? id : old_id;
+        if constexpr (kWriteId) {
+            const u32 old_id = vis[i];
+            vis[i] = pass ? id : old_id;
+        }
     }
 }
 
-} // namespace
-
-void raster_triangle_in_tile(const TriSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float* tile_depth,
-                             u32* tile_visibility) {
+template <bool kWriteId>
+void raster_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float* tile_depth,
+                    u32* tile_visibility) {
     constexpr i32 kBlock = i32(kBlockSize);
     constexpr i32 kSpan = kBlock - 1;
     const i32 x_begin = std::max(t.min_x, tile_x0) & ~(kBlock - 1);
@@ -256,12 +274,24 @@ void raster_triangle_in_tile(const TriSetup& t, u32 id, i32 tile_x0, i32 tile_y0
             }
             if (reject) continue;
             const usize block = tile_local_index(u32(bx - tile_x0), u32(by - tile_y0));
+            u32* vis = kWriteId ? tile_visibility + block : nullptr;
             if (accept)
-                raster_block<false>(t, id, bx, by, be, tile_depth + block, tile_visibility + block);
+                raster_block<false, kWriteId>(t, id, bx, by, be, tile_depth + block, vis);
             else
-                raster_block<true>(t, id, bx, by, be, tile_depth + block, tile_visibility + block);
+                raster_block<true, kWriteId>(t, id, bx, by, be, tile_depth + block, vis);
         }
     }
+}
+
+} // namespace
+
+void raster_triangle_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float* tile_depth,
+                             u32* tile_visibility) {
+    raster_in_tile<true>(t, id, tile_x0, tile_y0, tile_depth, tile_visibility);
+}
+
+void raster_depth_in_tile(const DepthSetup& t, i32 tile_x0, i32 tile_y0, float* tile_depth) {
+    raster_in_tile<false>(t, 0, tile_x0, tile_y0, tile_depth, nullptr);
 }
 
 } // namespace tw

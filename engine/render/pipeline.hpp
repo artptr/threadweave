@@ -30,11 +30,13 @@ struct Camera {
 
 struct FrameStats {
     double transform_ms = 0, setup_ms = 0, raster_ms = 0, total_ms = 0; // wall clock
+    double shadow_ms = 0; // wall clock: shadow map setup + raster (all cascades)
     // CPU time summed over all tile jobs (all threads); splits raster_ms into its two halves.
     double raster_cpu_ms = 0, shade_cpu_ms = 0;
     u32 triangles_in = 0;    // submitted
     u32 triangles_setup = 0; // survived culling/clipping (after fan split)
     u32 setup_chunks = 0;
+    u32 shadow_triangles = 0; // depth setups over all cascades
 };
 
 // Sort-middle tiled renderer:
@@ -44,6 +46,8 @@ struct FrameStats {
 //   3. raster      parallel over 64x64 tiles; each tile walks bins in chunk order (= submission
 //                  order, so output is identical for any thread count), fills a depth+visibility
 //                  buffer, then shades every visible pixel exactly once (deferred, no overdraw cost)
+// When Lighting::shadow enables it, a shadow pass runs between 1 and 2: the same setup/bin and
+// tiled raster, depth only, into one orthographic map per cascade (see ShadowSettings).
 class Pipeline {
 public:
     explicit Pipeline(JobSystem& jobs) : jobs_(jobs) {}
@@ -52,13 +56,19 @@ public:
                 Framebuffer& fb);
 
     const FrameStats& stats() const { return stats_; }
+    // Shadow cascades of the last frame (cascades == 0 if shadows were off); for tests and tools.
+    const ShadowFrame& shadow_frame() const { return shadow_; }
 
 private:
     struct InstanceRange {
         u32 first_vertex, first_triangle, end_triangle;
     };
 
-    void transform(std::span<const MeshInstance> instances, const Mat4& view_proj);
+    void transform(std::span<const MeshInstance> instances, const Mat4& view_proj, bool light_space);
+    void fit_shadow_cascades(const ShadowSettings& settings, Vec3 key_dir, const Camera& camera,
+                             float aspect);
+    void shadow_setup_and_bin(std::span<const MeshInstance> instances);
+    void shadow_raster();
     void setup_and_bin(std::span<const MeshInstance> instances, const Viewport& vp, u32 tiles_x, u32 tiles);
     void raster_and_shade(Framebuffer& fb, const ShadeFrame& shade);
 
@@ -77,6 +87,17 @@ private:
     std::vector<const TriSetup*> chunk_ptrs_;         // [chunk] -> chunk_setups_[chunk].data()
     std::vector<std::vector<u32>> bins_;              // [chunk * tiles + tile] -> local setup indices
     AlignedArray<double> tile_cpu_ms_;                // [tile * 2 + {0: raster, 1: shade}]
+
+    // Shadow pass. Vertices in light space (x, y across the map, d along the light).
+    AlignedArray<float> lx_, ly_, ld_;
+    ShadowFrame shadow_; // cascades fitted this frame; depth points into shadow_depth_
+    float shadow_d_near_[kMaxShadowCascades] = {};
+    u32 shadow_tiles_per_cascade_ = 0;
+    u32 shadow_chunks_ = 0;
+    AlignedArray<float> shadow_depth_;                   // [cascade][tile][kTilePixels], block-linear
+    std::vector<std::vector<DepthSetup>> shadow_setups_; // [chunk] -> setups
+    std::vector<const DepthSetup*> shadow_ptrs_;
+    std::vector<std::vector<u32>> shadow_bins_; // [chunk * shadow tiles + tile]
 };
 
 } // namespace tw

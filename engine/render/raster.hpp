@@ -28,16 +28,20 @@ struct Viewport {
     static Viewport make(u32 width, u32 height);
 };
 
-// Everything the rasterizer and the deferred shading pass need for one screen-space triangle.
+// Edge functions, pixel bbox and depth plane: everything a depth-only pass (shadow maps) needs.
 // Edge functions are expressed per pixel: E(px, py) = a*px + b*py + c evaluated at the pixel
 // centre, with the top-left fill rule folded into c (pixel covered iff all E >= 0).
 // Float planes are evaluated relative to (ox, oy): v = p[0] + p[1]*(x - ox) + p[2]*(y - oy)
 // at pixel centres x = px + 0.5, y = py + 0.5.
-struct TriSetup {
+struct DepthSetup {
     i64 a[3], b[3], c[3];
     i32 min_x, min_y, max_x, max_y; // inclusive pixel bbox, clamped to the viewport
     float ox, oy;
     float z[3];                     // NDC depth (reverse-Z), linear in screen space
+};
+
+// Everything the rasterizer and the deferred shading pass need for one screen-space triangle.
+struct TriSetup : DepthSetup {
     float inv_w[3];                 // 1/w, for perspective-correct attributes
     float attr[kAttrCount][3];      // attr/w
     u32 material;
@@ -50,15 +54,21 @@ struct TriSetup {
 int clip_and_setup(const ClipVertex tri[3], const Viewport& vp, bool cull_backfaces, u32 material,
                    TriSetup* out);
 
+// Same clipping and setup, emitting only edges, bbox and depth (attributes are ignored).
+int clip_and_setup_depth(const ClipVertex tri[3], const Viewport& vp, bool cull_backfaces, DepthSetup* out);
+
 // Conservative test: false only if the triangle cannot cover any pixel centre in the square
 // [px0, px0 + extent) x [py0, py0 + extent).
-bool triangle_may_cover(const TriSetup& t, i32 px0, i32 py0, i32 extent);
+bool triangle_may_cover(const DepthSetup& t, i32 px0, i32 py0, i32 extent);
 
 // Rasterizes one triangle into the tile whose top-left pixel is (tile_x0, tile_y0): depth test
 // GREATER (reverse-Z), writes depth and `id` for every covered pixel that passes.
 // `tile_depth` / `tile_visibility` point at that tile's kTilePixels elements in block-linear
 // layout (see tile_local_index / Framebuffer::tile_depth). Processes whole 8x8 blocks.
-void raster_triangle_in_tile(const TriSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float* tile_depth,
+void raster_triangle_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float* tile_depth,
                              u32* tile_visibility);
+
+// Depth-only variant (shadow maps): depth test GREATER, writes depth only.
+void raster_depth_in_tile(const DepthSetup& t, i32 tile_x0, i32 tile_y0, float* tile_depth);
 
 } // namespace tw

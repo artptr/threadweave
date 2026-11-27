@@ -9,6 +9,11 @@ DemoScene::DemoScene()
       ground_(make_ground_plane(60.0f, 24)) {
     instances_[0] = {&knot_, Mat4::identity(), kMaterialMetal};
     instances_[1] = {&ground_, Mat4::identity(), kMaterialChecker};
+    lighting_.shadow.cascades = 3;
+    lighting_.shadow.resolution = 1024;
+    lighting_.shadow.splits[0] = 8.0f;
+    lighting_.shadow.splits[1] = 20.0f;
+    lighting_.shadow.splits[2] = 50.0f;
     camera_.fovy_radians = 55.0f * kPi / 180.0f;
     camera_.near_z = 0.05f;
     update(0.0);

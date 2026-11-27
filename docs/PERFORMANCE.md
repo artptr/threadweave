@@ -93,3 +93,47 @@ culling/clipping, 6 point lights), 150 frames:
 
 Shading is ~88% of tile CPU time here (most pixels are lit by several point lights and use
 `sin`/`atan2`-based procedural patterns), so shading is the clear next optimization target.
+
+### 2026-11-27 — cascaded sun shadow maps
+
+Both scenes now render dynamic sun shadows: `sanctuary` 4 cascades, `knot` 3 cascades, 1024²
+each, re-rendered every frame by the tiled rasterizer (depth only), 4×4-texel PCF in shading.
+`tw_bench` gained a `shadow` column (wall time of shadow setup + raster) and `--shadows 0|1`.
+Measured with the `headless` preset (Release, same flags as `release` minus SDL), 150 frames
+after 20 warmup, all runs in one session. "off" = new build with `--shadows 0`. It matches the
+previous build within noise. Its last-frame hash for sanctuary is identical; on the knot scene 3
+pixels differ by 1 LSB from changed FMA contraction in the checker shader.
+
+Knot scene (frame ms):
+
+| threads | before | off   | on    | shadow | shade cpu (off → on) | fps on |
+|--------:|-------:|------:|------:|-------:|---------------------:|-------:|
+| 1       | 34.13  | 34.26 | 59.62 | 11.96  | 24.37 → 37.46        | 16.8   |
+| 4       | 9.02   | 9.05  | 15.69 | 3.39   | 25.11 → 37.95        | 63.8   |
+| 8       | 4.90   | 4.93  | 9.06  | 2.43   | 25.27 → 38.36        | 110.4  |
+| 10      | 4.89   | 4.77  | 8.68  | 2.34   | 30.09 → 44.81        | 115.1  |
+
+Sanctuary scene (frame ms; the "before" run at 8/10 threads was disturbed, compare with "off"):
+
+| threads | before | off   | on     | shadow | shade cpu (off → on) | fps on |
+|--------:|-------:|------:|-------:|-------:|---------------------:|-------:|
+| 1       | 66.49  | 67.42 | 101.59 | 21.62  | 52.60 → 64.79        | 9.8    |
+| 2       | 34.43  | 34.23 | 51.00  | 11.27  | 52.78 → 63.66        | 19.6   |
+| 4       | 17.88  | 17.57 | 26.37  | 6.04   | 53.39 → 64.19        | 37.9   |
+| 8       | 11.49  | 9.68  | 14.81  | 3.66   | 56.30 → 67.75        | 67.5   |
+| 10      | 12.15  | 9.44  | 15.32  | 3.85   | 65.30 → 83.66        | 65.3   |
+
+Shadows cost ~+55% frame time on sanctuary, ~+85% on knot (where the whole 148k-triangle knot
+lands in all three cascades). Where it goes, sanctuary, 1 thread:
+
+- **Shadow setup + bin** (~134k depth setups over 4 cascades vs ~58k main setups): 16.3 ms
+  with per-cascade culling, **10.9 ms** after deciding facing once per triangle in light space
+  before any cascade (orthographic, so it is the same in all of them).
+- **Shadow raster** (4 × 1M texels incl. clear): ~10.5 ms, roughly proportional to setups.
+- **PCF in shading**: +12 ms shade CPU. Restricting lookups to pixels the sun can reach
+  (n·l > 0, foliage wrap, water) instead of n·l > −0.45 saved ~2 ms of it.
+
+The depth-only raster block is still one vectorized 64-trip loop (`vecreport`: width 4 for all
+four `raster_block` instantiations), and the light-space transform vectorizes (width 4).
+Scaling of the shadow stage: 5.9× at 8 threads. Follow-ups in ROADMAP (PCF in SoA packets,
+caster culling per cascade, cheaper far cascades).

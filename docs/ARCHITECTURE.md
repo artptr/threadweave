@@ -12,13 +12,34 @@
 ## Frame pipeline (sort-middle, tiled, deferred)
 
 ```
- MeshInstance[] ─► 1 transform ─► 2 setup + bin ─► 3 raster (vis buffer) ─► 3b shade ─► Framebuffer.color
-                   ∥ vertices     ∥ tri chunks      ∥ 64×64 tiles             (same tile job)
+ MeshInstance[] ─► 1 transform ─► S shadow setup + bin ─► S raster (depth only) ──┐  shadow maps
+                   ∥ vertices     ∥ tri chunks             ∥ 64×64 map tiles       │
+                               ─► 2 setup + bin ─► 3 raster (vis buffer) ─► 3b shade ─► Framebuffer.color
+                                  ∥ tri chunks      ∥ 64×64 tiles             (same tile job)
 ```
 
 1. **Transform** (`Pipeline::transform`): `parallel_for` over vertices of each instance. Inputs and
    outputs are SoA float streams; the loop is plain multiply-adds with `TW_RESTRICT` and vectorizes.
-   Produces clip-space position, world position and world normal.
+   Produces clip-space position, world position and world normal, and, when shadows are on,
+   light-space position (two coordinates across the shadow map, one along the light).
+
+S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `shadow_setup_and_bin`, `shadow_raster`), only
+   when `Lighting::shadow.cascades > 0`. Cascaded shadow maps for the key light:
+   - each cascade is an orthographic map fitted to the bounding sphere of one view-frustum slice
+     (`ShadowSettings::splits`). The radius depends only on the projection, so the map scale never
+     changes as the camera turns, and the centre is snapped to whole texels so the texel grid stays
+     fixed in the world. Shadow edges don't crawl while the camera moves;
+   - setup runs over triangle chunks like stage 2, but emits lean `DepthSetup`s (edges, bbox, depth
+     plane; `TriSetup` extends it with attributes) via `clip_and_setup_depth`, per cascade the
+     triangle overlaps. Only faces turned **away** from the light are kept (vertex order is
+     swapped so ordinary back-face culling does it; facing is decided once per triangle since it
+     is the same in every orthographic cascade). Lit surfaces therefore never shadow themselves,
+     which removes most acne without large biases. Casters should be closed meshes;
+   - depth is clamped at the cascade's near end ("pancaking"), so casters between the light and the
+     cascade, such as mountains, still occlude;
+   - raster: `parallel_for` over the tiles of all cascades, depth only (`raster_depth_in_tile`,
+     the same 64-trip block kernel without the id store). Max-depth is order independent, so the
+     maps are deterministic regardless of scheduling.
 
 2. **Setup + bin** (`Pipeline::setup_and_bin`, `clip_and_setup`): `parallel_for` over triangle chunks
    (chunk size depends only on triangle and thread counts; several chunks per thread). Per triangle:
@@ -48,6 +69,12 @@
      Blinn-Phong, hemispheric ambient and up to 8 windowed point lights; fog is exponential or
      analytic height fog with sun in-scattering,
      ACES tonemap, 4096-entry sRGB LUT. Background pixels shade a procedural sky.
+   - Shadows (`sun_visibility`) scale the key light's diffuse and specular terms. Pick the finest
+     cascade that contains the point (with room for the filter), offset the receiver along its
+     normal (`normal_offset` texels) plus a small depth bias, then run a 4×4-texel PCF (three
+     bilinear taps per axis, fixed shape). Near a cascade's border it cross-fades into the next
+     one; the last fades out to unshadowed. Skipped for pixels the key light can't reach anyway.
+     Point lights are unshadowed.
 
 ## Threading model
 
@@ -60,6 +87,8 @@ and the caller blocks until all workers have left the batch. It is deliberately 
 
 - Framebuffer planes are 64-byte aligned and padded to whole tiles, so block loops never need
   edge-of-screen branches.
+- Shadow maps (`Pipeline::shadow_depth_`, cascades × resolution², 4 MiB per 1024² cascade) use the
+  same tiled block-linear layout as framebuffer depth.
 - Colour is linear (row `stride`) for presentation. Depth and visibility are **tiled block-linear**:
   tiles of 64×64 stored contiguously, 8×8 blocks contiguous inside a tile, pixels row-major inside a
   block. Use `Framebuffer::tiled_index` / `depth_at` / `visibility_at` to address them; never assume

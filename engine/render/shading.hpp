@@ -47,6 +47,27 @@ struct PointLight {
     float radius = 1.0f;   // influence ends smoothly here
 };
 
+inline constexpr u32 kMaxShadowCascades = 4;
+
+// Cascaded shadow maps for the key light (the sun). Each cascade is an orthographic depth map
+// fitted to a bounding sphere of one slice of the view frustum, re-rendered every frame by the
+// same tiled rasterizer, so everything that moves casts and receives shadows.
+// Only back faces (as seen from the light) are rendered into the maps, which keeps lit surfaces
+// from shadowing themselves: casters should be closed meshes; a single-sided surface casts
+// only where it faces away from the light.
+struct ShadowSettings {
+    u32 cascades = 0;                      // 0 disables shadows; at most kMaxShadowCascades
+    u32 resolution = 1024;                 // texels per cascade side, multiple of kTileSize
+    float splits[kMaxShadowCascades] = {}; // view distance where each cascade ends, increasing
+    // Depth range kept in front of each cascade's sphere, towards the light. Casters nearer than
+    // that (a mountain between the sun and the scene) are flattened onto the near plane and still
+    // occlude; only triangles crossing that plane get distorted depth, so keep it well above the
+    // size of the scene's largest shadow-casting triangles.
+    float caster_reach = 60.0f;
+    float normal_offset = 1.5f; // receivers are pushed along their normal by this many texels
+    float depth_bias = 0.5f;    // in texels of the cascade
+};
+
 struct Lighting {
     Vec3 key_dir{0.4f, 0.8f, 0.35f}; // towards the light, normalized by the pipeline
     Vec3 key_color{1.6f, 1.45f, 1.25f};
@@ -66,14 +87,36 @@ struct Lighting {
     PointLight points[kMaxPointLights];
     u32 point_count = 0;
 
+    ShadowSettings shadow;
+
     // Material table indexed by MeshInstance::material. Empty -> default_materials().
     // The scene owns the storage; it must outlive the render call.
     std::span<const MaterialDesc> materials;
 };
 
+// One rendered shadow cascade, as the shading pass reads it. Light space is the orthonormal basis
+// in ShadowFrame; map NDC = (light_xy - centre) * inv_half_extent, depth = (d_far - d) * inv_range
+// (reverse: 1 = towards the light), as written by the rasterizer with depth test GREATER.
+struct ShadowCascade {
+    float cx = 0, cy = 0;      // light-space centre
+    float inv_half_extent = 1; // light-space units -> map NDC
+    float d_far = 0, inv_range = 1;
+    float offset = 0;             // normal offset, world units
+    float bias = 0;               // depth bias, depth units
+    const float* depth = nullptr; // resolution^2 texels, tiled block-linear like Framebuffer depth
+};
+
+struct ShadowFrame {
+    u32 cascades = 0; // 0: no shadows, the key light is unoccluded
+    u32 resolution = 0;
+    Vec3 right, up, fwd; // light basis; fwd is the direction the light travels
+    ShadowCascade cascade[kMaxShadowCascades];
+};
+
 // Per-frame constants the deferred shading pass needs to reconstruct view rays and positions.
 struct ShadeFrame {
     Lighting lighting;                // materials resolved (never empty)
+    ShadowFrame shadow;               // cascades rendered this frame
     Vec3 camera_pos;
     Vec3 cam_forward, cam_right, cam_up; // camera basis, world space
     float tan_half_fovy = 0.5f;

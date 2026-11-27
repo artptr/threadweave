@@ -14,6 +14,7 @@ namespace {
 
 struct Options {
     bool headless = false;
+    bool shadows = true;
     unsigned threads = 0;
     tw::u32 width = 1280, height = 720;
     tw::u32 frames = 0; // 0 = run until closed (interactive); headless default below
@@ -31,7 +32,8 @@ void usage() {
         "  --size WxH          render resolution (default 1280x720)\n"
         "  --out DIR           headless output directory (default out)\n"
         "  --save-every K      headless: also save every K-th frame\n"
-        "  --scene NAME        %.*s (default sanctuary)\n",
+        "  --scene NAME        %.*s (default sanctuary)\n"
+        "  --no-shadows        disable shadow maps\n",
         int(tw::kSceneNames.size()), tw::kSceneNames.data());
 }
 
@@ -41,6 +43,7 @@ bool parse(int argc, char** argv, Options& o) {
         auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
         const char* v = nullptr;
         if (!std::strcmp(a, "--headless")) o.headless = true;
+        else if (!std::strcmp(a, "--no-shadows")) o.shadows = false;
         else if (!std::strcmp(a, "--frames") && (v = next())) o.frames = tw::u32(std::strtoul(v, nullptr, 10));
         else if (!std::strcmp(a, "--threads") && (v = next())) o.threads = unsigned(std::strtoul(v, nullptr, 10));
         else if (!std::strcmp(a, "--save-every") && (v = next())) o.save_every = tw::u32(std::strtoul(v, nullptr, 10));
@@ -98,17 +101,20 @@ int main(int argc, char** argv) {
                 opt.headless ? "headless" : "window", opt.scene.c_str());
 
     const double start = tw::now_seconds();
-    double sum_ms = 0, sum_xform = 0, sum_setup = 0, sum_raster = 0;
+    double sum_ms = 0, sum_xform = 0, sum_shadow = 0, sum_setup = 0, sum_raster = 0;
     tw::u32 frame = 0;
     for (; opt.frames == 0 || frame < opt.frames; ++frame) {
         if (!presenter->pump_events()) break;
         // Headless uses a fixed 60 Hz timeline so output is reproducible.
         const double t = opt.headless ? frame / 60.0 : tw::now_seconds() - start;
         scene.update(t);
-        pipeline.render(scene.instances(), scene.camera(), scene.lighting(), fb);
+        tw::Lighting lighting = scene.lighting();
+        if (!opt.shadows) lighting.shadow.cascades = 0;
+        pipeline.render(scene.instances(), scene.camera(), lighting, fb);
         const tw::FrameStats& s = pipeline.stats();
         sum_ms += s.total_ms;
         sum_xform += s.transform_ms;
+        sum_shadow += s.shadow_ms;
         sum_setup += s.setup_ms;
         sum_raster += s.raster_ms;
         presenter->present(fb, s, frame);
@@ -116,11 +122,12 @@ int main(int argc, char** argv) {
 
     if (frame > 0) {
         const tw::FrameStats& s = pipeline.stats();
-        std::printf("%u frames | avg %.2f ms (%.1f fps) | xform %.2f  setup %.2f  raster+shade %.2f ms\n", frame,
-                    sum_ms / frame, 1000.0 * frame / sum_ms, sum_xform / frame, sum_setup / frame,
-                    sum_raster / frame);
-        std::printf("triangles: %u submitted, %u rasterized, %u setup chunks\n", s.triangles_in, s.triangles_setup,
-                    s.setup_chunks);
+        std::printf("%u frames | avg %.2f ms (%.1f fps) | xform %.2f  shadow %.2f  setup %.2f  raster+shade "
+                    "%.2f ms\n",
+                    frame, sum_ms / frame, 1000.0 * frame / sum_ms, sum_xform / frame, sum_shadow / frame,
+                    sum_setup / frame, sum_raster / frame);
+        std::printf("triangles: %u submitted, %u rasterized, %u setup chunks, %u shadow setups\n",
+                    s.triangles_in, s.triangles_setup, s.setup_chunks, s.shadow_triangles);
         if (opt.headless) std::printf("last frame hash: %016llx\n", static_cast<unsigned long long>(tw::hash_color(fb)));
     }
     return 0;

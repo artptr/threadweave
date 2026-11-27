@@ -268,6 +268,12 @@ SanctuaryScene::SanctuaryScene()
     lighting_.exposure = 0.9f;
     lighting_.point_count = kOrbs;
     lighting_.materials = materials_;
+    lighting_.shadow.cascades = 4;
+    lighting_.shadow.resolution = 1024;
+    lighting_.shadow.splits[0] = 14.0f; // camera orbits ~22 units from the altar
+    lighting_.shadow.splits[1] = 32.0f;
+    lighting_.shadow.splits[2] = 70.0f;
+    lighting_.shadow.splits[3] = 160.0f; // mountain ring
 
     camera_.fovy_radians = 55.0f * kPi / 180.0f;
     camera_.near_z = 0.05f;
