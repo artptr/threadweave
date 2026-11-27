@@ -260,7 +260,10 @@ SanctuaryScene::SanctuaryScene()
     lighting_.key_dir = {-0.80f, 0.30f, -0.30f};
     lighting_.key_color = {1.7f, 1.2f, 0.75f};
     lighting_.fill_dir = {0.6f, 0.35f, 0.5f};
-    lighting_.fill_color = {0.18f, 0.24f, 0.45f};
+    // Faint: the fill is unshadowed, so it lights every face turned away from the sun. Much
+    // stronger and those faces stop reading as shaded next to the shadows they cast; the
+    // hemispheric sky ambient carries the light in the shade.
+    lighting_.fill_color = {0.045f, 0.06f, 0.11f};
     lighting_.sky_zenith = {0.10f, 0.17f, 0.40f};
     lighting_.sky_horizon = {0.95f, 0.55f, 0.32f};
     lighting_.ground_ambient = {0.10f, 0.08f, 0.06f};
