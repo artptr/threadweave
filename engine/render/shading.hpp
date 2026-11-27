@@ -34,6 +34,24 @@ enum class ShadingModel : u32 {
     // base tints soil/grass/rock; param[0] water level (wet banks up to 1 above it), param[1]
     // radius from the origin beyond which ground reads as forest roof
     kJungleGround,
+
+    // Bump-mapped ashlar masonry: the shading normal follows a procedural height field of
+    // param[0]-high courses of ~param[1]-long blocks (rows of random length and offset) with
+    // bevelled, chipped edges, slightly domed faces and a rough surface, set in recessed mortar of
+    // colour rim_color; rim = relief depth in world units. Top and bottom faces get paving of
+    // param[2] x 0.75 param[2] slabs (param[2] = 0: as on walls). base = stone, specular for the
+    // block faces. param[3] > 0: soot towards the top of walls (from y = 4), damp at their foot.
+    kMasonry,
+    // Polished metal (plate armour, blades): base = reflectance at normal incidence (Schlick
+    // fresnel), specular scales sharp highlights from the key and point lights; rim_color is the
+    // radiance of the surroundings it mirrors (brightest towards the horizon), times rim.
+    kPolished,
+    // Wood: grain streaks along world axis param[0] (0 = x, 1 = y, 2 = z) of param[1] streaks per
+    // unit across; param[2] > 0 adds planks of that width with dark seams. base, specular.
+    kWood,
+    // Flickering flame, unlit: rim_color at the edges to base in the core, times param[0], with
+    // rising turbulence (Lighting::time) and a white-hot core of strength param[1].
+    kFlame,
 };
 
 struct MaterialDesc {
@@ -52,7 +70,7 @@ enum Material : u32 {
 };
 std::span<const MaterialDesc> default_materials();
 
-inline constexpr u32 kMaxPointLights = 8;
+inline constexpr u32 kMaxPointLights = 16;
 inline constexpr u32 kNoInstance = 0xFFFFFFFFu;
 
 struct PointLight {
@@ -153,6 +171,17 @@ struct Lighting {
     // Scales the hemispheric ambient (sky_zenith over ground_ambient) without changing the sky:
     // a saturated blue sky would otherwise flood every shadow with blue.
     float ambient_scale = 1.0f;
+    // > 0: night sky instead of the day gradient: stars of this brightness (and a faint Milky
+    // Way), and a moon disc in key_dir with a halo, of radiance key_color * moon_brightness.
+    float stars = 0.0f;
+    float moon_brightness = 10.0f;
+    // > 0: light scattered towards the eye by the air around point lights (glowing halos in a
+    // smoky hall), integrated in closed form along the view ray up to the visible surface, within
+    // point_scatter_reach * radius of each light. A light's halo counts only where the point of
+    // the ray closest to the light is unshadowed in its cube map, so halos do not shine through
+    // walls; it fades out as the camera comes within the inner part of that reach.
+    float point_scatter = 0.0f;
+    float point_scatter_reach = 0.5f;
     float exposure = 1.0f;
     float time = 0.0f;            // seconds; animates procedural materials (water)
 
@@ -213,6 +242,7 @@ struct ShadeFrame {
     Vec3 cam_forward, cam_right, cam_up; // camera basis, world space
     float tan_half_fovy = 0.5f;
     float aspect = 1.0f;
+    float near_z = 0.05f; // depth plane value d is view depth near_z / d (reverse-Z, infinite far)
     u32 width = 0, height = 0;
     AoView ao;
 };
@@ -223,13 +253,15 @@ inline constexpr u32 kTriIdMaxChunks = 1u << (32 - kTriIdLocalBits);
 inline constexpr u32 make_tri_id(u32 chunk, u32 local) { return (chunk << kTriIdLocalBits) | local; }
 
 // Resolves the visibility buffer of one tile into final sRGB colour.
-// `chunk_setups[chunk]` points at that chunk's TriSetup array. `tile_visibility[s]` is the tile's
-// block-linear visibility of sample s < samples (Framebuffer::tile_sample_visibility); `color` is
-// the linear colour plane. A pixel whose samples all see one triangle is shaded once at its centre;
+// `chunk_setups[chunk]` points at that chunk's TriSetup array. `tile_visibility[s]` and
+// `tile_depth[s]` are the tile's block-linear visibility and depth of sample s < samples
+// (Framebuffer::tile_sample_visibility / tile_sample_depth); `color` is the linear colour plane.
+// Point lights are culled per tile first: a light whose sphere misses the tile's sub-frustum and
+// depth range is skipped for all its pixels (bit-identical to testing it per pixel). A pixel whose samples all see one triangle is shaded once at its centre;
 // otherwise once per distinct triangle (at the centroid of its samples), and the tonemapped
 // results are averaged by coverage. Returns the number of shading evaluations.
 u32 shade_tile(const ShadeFrame& frame, const TriSetup* const* chunk_setups,
-               const u32* const* tile_visibility, u32 samples, u32* color, u32 stride, i32 tile_x0,
-               i32 tile_y0);
+               const u32* const* tile_visibility, const float* const* tile_depth, u32 samples, u32* color,
+               u32 stride, i32 tile_x0, i32 tile_y0);
 
 } // namespace tw

@@ -27,6 +27,7 @@ ctest --preset headless                                      # unit + portabilit
 ./build/headless/threadweave --headless --frames 120 --out out   # writes out/frame_00119.ppm, prints hash
 ./build/headless/tw_bench --threads 1,2,4,8 --frames 200     # per-stage timings + scaling (scene knot)
 ./build/headless/tw_bench --scene sanctuary                  # the heavier default app scene
+./build/headless/threadweave --headless --scene castle --frames 1 --start 50 --out out  # one frame at t = 50 s
 
 cmake --preset release && cmake --build --preset release     # with SDL3 window (fetched if not installed)
 ./build/release/threadweave                                  # interactive; Esc/Q quits, stats in title
@@ -52,7 +53,8 @@ There is no human in the loop to look at a window. After any rendering change:
 - `engine/math` `Vec3/Vec4/Mat4`, reverse-Z infinite perspective
 - `engine/render` framebuffer, mesh (SoA), raster (clip/setup/tile raster), shading, pipeline, PPM I/O
 - `engine/demo` demo scenes behind `Scene` / `make_scene` (`sanctuary` = app default, `knot` = bench default,
-  `jungle` = lost city in a rainforest); `procedural.hpp` has the construction-time noise and RNG
+  `jungle` = lost city in a rainforest, `castle` = moonlit castle with torches and guards);
+  `procedural.hpp` has the construction-time noise and RNG, `geometry.hpp` the mesh-building helpers
 - `app/` CLI + presenters (SDL3 window, headless PPM)
 - `tests/` tiny in-house harness (`TW_TEST`, `TW_EXPECT`), `bench/` `tw_bench`
 - `tools/check_portability.cmake` intrinsics/asm scanner

@@ -21,6 +21,7 @@ struct Options {
     tw::u32 width = 1280, height = 720;
     tw::u32 frames = 0; // 0 = run until closed (interactive); headless default below
     tw::u32 save_every = 0;
+    double start = 0.0; // headless: scene time of the first frame, seconds
     std::string out_dir = "out";
     std::string scene = "sanctuary";
 };
@@ -34,6 +35,7 @@ void usage() {
         "  --size WxH          render resolution (default 1280x720)\n"
         "  --out DIR           headless output directory (default out)\n"
         "  --save-every K      headless: also save every K-th frame\n"
+        "  --start SECONDS     headless: scene time of the first frame (default 0)\n"
         "  --scene NAME        %.*s (default sanctuary)\n"
         "  --no-shadows        disable shadow maps (sun and point lights)\n"
         "  --no-ao             disable screen-space ambient occlusion\n"
@@ -56,6 +58,7 @@ bool parse(int argc, char** argv, Options& o) {
             o.msaa = tw::u32(std::strtoul(v, nullptr, 10));
             if (o.msaa != 1 && o.msaa != tw::kMaxSamples) return false;
         }
+        else if (!std::strcmp(a, "--start") && (v = next())) o.start = std::strtod(v, nullptr);
         else if (!std::strcmp(a, "--out") && (v = next())) o.out_dir = v;
         else if (!std::strcmp(a, "--scene") && (v = next())) o.scene = v;
         else if (!std::strcmp(a, "--size") && (v = next())) {
@@ -115,7 +118,7 @@ int main(int argc, char** argv) {
     for (; opt.frames == 0 || frame < opt.frames; ++frame) {
         if (!presenter->pump_events()) break;
         // Headless uses a fixed 60 Hz timeline so output is reproducible.
-        const double t = opt.headless ? frame / 60.0 : tw::now_seconds() - start;
+        const double t = opt.headless ? opt.start + frame / 60.0 : tw::now_seconds() - start;
         scene.update(t);
         tw::Lighting lighting = scene.lighting();
         if (!opt.shadows) lighting.shadow.cascades = lighting.shadow.point_resolution = 0;

@@ -83,11 +83,23 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
    - `shade_tile` resolves each visible pixel once: perspective-correct attributes from the plane
      equations, then the triangle's `MaterialDesc` (from the scene's material table,
      `Lighting::materials`) picks a `ShadingModel`: metal, checker, terrain, animated water with sky
-     reflection, tiled stone, foliage, matte, crystal, emissive, mossy masonry, jungle ground.
+     reflection, tiled stone, foliage, matte, crystal, emissive, mossy masonry, jungle ground,
+     bump-mapped masonry, polished metal, wood, flame.
      Lighting is key + fill Blinn-Phong, hemispheric ambient (`Lighting::ambient_scale`) and up to
-     8 windowed point lights; fog is exponential or analytic height fog with sun in-scattering,
+     16 windowed point lights; fog is exponential or analytic height fog with sun in-scattering,
      ACES tonemap, 4096-entry sRGB LUT. Background pixels shade a procedural sky, optionally with
-     drifting cumulus (`Lighting::cloud_cover`, also seen in water reflections).
+     drifting cumulus (`Lighting::cloud_cover`, also seen in water reflections), or a night sky
+     (`Lighting::stars`): stars on a grid over the faces of a cube around the viewer (one
+     candidate per cell, away from the cell border so none is clipped), a faint Milky Way, and a
+     moon disc with maria and a halo in the key light's direction.
+   - **Tiled light culling** (`tile_lights`): before shading a tile, every point light's sphere is
+     tested against the tile's sub-frustum (four side planes through the camera, widened by one
+     pixel for MSAA samples) and the view-depth range of the tile's samples (an integer min/max
+     over the depth planes; positive floats order like their bits, and that reduction vectorizes).
+     The per-pixel loops (`point_lights`, the polished-metal loop, `point_scatter`) then walk only
+     the tile's bit mask, in index order. The tests are conservative with margins, so a culled
+     light is one every pixel would have skipped: the image is bit-identical to looping over all
+     lights (checked on sanctuary and castle hashes).
    - Procedural surface detail comes from integer-hashed value noise evaluated per shaded point
      (no textures): masonry courses and per-block tone/tilt, moss, lichen and rain streaks
      (`kMossyStone`); soil, grass, cliffs and a far forest roof (`kJungleGround`); leaf-colour
@@ -95,6 +107,27 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      its params set). Patterns fade out with distance before they would alias, since MSAA does not
      filter inside a triangle. These materials and the cloudy sky live in `TW_NOINLINE` functions
      so they do not bloat `shade_point` for the others.
+   - **Bump mapping without textures** (`kMasonry`): the shading normal is tilted by the analytic
+     gradient of a procedural height field in the face's plane (projected along the dominant
+     normal axis; top faces get a paving grid): rows of random block length and offset, a
+     bevelled border whose edge distance is perturbed by gradient noise (chipped arrises), a
+     slight dome and tilt per block, and two octaves of value noise with analytic derivatives
+     (`value_noise2_grad`). The bumped normal drives the key and point lights, so grazing torch
+     light picks out every joint; the geometric face still decides whether the key light reaches
+     it. The relief fades out between 14 and 45 world units of distance.
+   - `kPolished` mirrors a procedural surround (a bright horizon band broken into patches by noise
+     over the reflection direction, a dim floor, a dark roof) with Schlick fresnel, plus a ^256
+     mirror image and a ^32 glare lobe of the key and every point light (its own shadowed light
+     loop). `kWood` streaks grain along a world axis and can cut planks; `kFlame` is unlit, with
+     upward-scrolling turbulence and a hot core facing the eye.
+   - **Halos** (`point_scatter`, `Lighting::point_scatter`): light scattered towards the eye by the
+     air around each point light, integrated along the view ray from the camera to the visible
+     surface (or far away for the sky) in closed form: inside the light's scattering sphere the
+     integral of 1/d² is an arctangent difference, computed as one `fast_atan2` (minimax polynomial),
+     faded to zero at the sphere's edge. A halo counts only where the ray's closest point to the
+     light is lit in that light's cube map (one lookup), so torches behind walls do not glow
+     through them, and it fades out as the camera enters the halo (otherwise the whole view would
+     wash out like fog).
    - Shadows (`sun_visibility`) scale the key light's diffuse and specular terms. Pick the finest
      cascade that contains the point (with room for the filter), offset the receiver along its
      normal (`normal_offset` texels) and push it a little *away* from the light (`depth_bias`: the

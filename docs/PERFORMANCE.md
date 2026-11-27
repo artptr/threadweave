@@ -314,3 +314,51 @@ most of them foliage that is off-screen or under the canopy; per-cluster culling
 obvious next step. Shadow casting already goes through low-detail proxies: foliage masses at
 36 or 20 triangles each, the terrain at 120² cells sunk by one unit (151k fewer shadow-casting
 triangles than the 300² terrain).
+
+### 2026-11-27 — `castle` scene; bump-mapped masonry, polished metal, halos; tiled light culling
+
+New scene `castle` (see README). Engine additions, all opt-in: `ShadingModel::kMasonry` (bump
+mapping from an analytic height-field gradient), `kPolished`, `kWood`, `kFlame`; a night sky
+(`Lighting::stars`); point-light halos (`Lighting::point_scatter`); `kMaxPointLights` 8 → 16; and
+per-tile point-light culling, which applies to every scene with point lights. Last-frame hashes of
+the 120-frame headless runs are unchanged for knot (0d1df73d22521969), sanctuary
+(d0a287c3f9cb7711) and jungle (c682ad1294225e14); castle frames with culling forced off hash the
+same as with it on.
+
+Existing scenes, `headless` preset, 150 frames after 20 warmup, 4x MSAA, back to back, frame ms
+(before = previous commit):
+
+| scene     | threads | before | after  | shade cpu before → after |
+|-----------|--------:|-------:|-------:|-------------------------:|
+| knot      | 1       | 91.94  | 92.38  | 52.57 → 53.01            |
+| knot      | 10      | 13.44  | 13.57  | 64.25 → 64.83            |
+| sanctuary | 1       | 172.39 | 171.04 | 103.22 → 102.01          |
+| sanctuary | 10      | 24.38  | 24.22  | 128.42 → 126.79          |
+
+Within noise; knot has no point lights, sanctuary's six orbs each reach most of the plaza.
+
+Castle (~235k triangles submitted, ~42k rasterized, ~130k shadow setups for 4 cascades and 16
+cube maps), same settings:
+
+| threads | frame ms | xform | shadow | setup | raster+shade | rast cpu | shade cpu | shade/px | fps  |
+|--------:|---------:|------:|-------:|------:|-------------:|---------:|----------:|---------:|-----:|
+| 1       | 293.94   | 1.19  | 36.04  | 6.15  | 250.55       | 20.09    | 230.43    | 1.068    | 3.4  |
+| 4       | 76.12    | 0.62  | 10.24  | 1.79  | 63.46        | 20.53    | 232.87    | 1.068    | 13.1 |
+| 8       | 40.52    | 0.59  | 6.07   | 1.03  | 32.82        | 21.30    | 240.10    | 1.068    | 24.7 |
+| 10      | 42.30    | 0.65  | 6.10   | 1.07  | 34.47        | 28.89    | 309.80    | 1.068    | 23.6 |
+| 10, 1x  | 35.02    | 0.63  | 5.86   | 0.92  | 27.61        | 6.82     | 264.22    | 1.000    | 28.6 |
+
+Few triangles reach the screen, so raster is cheap; shading is ~90% of the frame. Where it goes,
+single thread, shade CPU averaged over eight camera times along the loop (hall, dais, courtyard,
+walls), before culling: everything 239.4 ms; without halos 175.2; without point-light shadows
+189.9; without point lights (and so halos) 118.6; without moon shadows 218.3. Halos and point
+lights are each about a quarter, half of that in cube-map lookups.
+
+- Halos with one polynomial `fast_atan2` instead of two `std::atan`: 239.4 → 233.9 ms.
+- Tiled light culling: 233.9 → 222.1 ms (−5%). Small because in the hall most torches reach most
+  of what is in view; the bench frames (the opening shot down the whole hall, every light in view)
+  gain least. Its cost, the depth min/max over a tile's four sample planes, is an integer
+  reduction (`vectorized loop (vectorization width: 4, interleaved count: 4)`), well under 1% of
+  shade CPU. The per-tile frustum test is 16 sphere-plane tests.
+
+Kept as `ROADMAP` items: halos at half resolution, cube-map lookups in packets.

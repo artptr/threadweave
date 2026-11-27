@@ -6,7 +6,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstring>
+#include <limits>
 
 namespace tw {
 
@@ -118,6 +121,20 @@ TW_FORCEINLINE float fbm2(float x, float y) {
     return sum * (1.0f / 0.9375f);
 }
 
+// Smooth 2D value noise in [0, 1] on lattice `seed`, with its gradient (d/dx, d/dy) in gx, gy.
+TW_FORCEINLINE float value_noise2_grad(float x, float y, i32 seed, float& gx, float& gy) {
+    const float fx = std::floor(x), fy = std::floor(y);
+    const i32 ix = i32(fx), iy = i32(fy);
+    const float tx = x - fx, ty = y - fy;
+    const float ux = tx * tx * (3.0f - 2.0f * tx), uy = ty * ty * (3.0f - 2.0f * ty);
+    const float a = hash_unit(hash3i(ix, iy, seed)), b = hash_unit(hash3i(ix + 1, iy, seed));
+    const float c = hash_unit(hash3i(ix, iy + 1, seed)), d = hash_unit(hash3i(ix + 1, iy + 1, seed));
+    const float k = a - b - c + d;
+    gx = 6.0f * tx * (1.0f - tx) * ((b - a) + k * uy);
+    gy = 6.0f * ty * (1.0f - ty) * ((c - a) + k * ux);
+    return a + (b - a) * ux + (c - a) * uy + k * ux * uy;
+}
+
 // Cumulus layer for sky direction `dir` (dir.y > 0): returns the lit cloud colour and its
 // coverage in `alpha`. The layer is a plane above the camera, so clouds shrink and thin towards
 // the horizon, where they also fade into the haze.
@@ -153,9 +170,84 @@ TW_NOINLINE Vec3 cloudy_sky(const Lighting& L, Vec3 dir, Vec3 key_dir) {
     return c + L.key_color * ((1.0f - a) * (0.08f * glow + 2.0f * pow64(pow64(sun))) + a * 0.03f * glow);
 }
 
+// Night sky (Lighting::stars > 0): dark gradient, a moon disc with maria and a halo in key_dir,
+// a faint Milky Way and stars. Stars sit on a grid over the six faces of a cube around the
+// viewer (one candidate per cell, kept away from the cell border so none is cut off).
+TW_NOINLINE Vec3 night_sky(const Lighting& L, Vec3 dir, Vec3 key_dir) {
+    const float up = dir.y;
+    Vec3 c = up > 0.0f ? lerp(L.sky_horizon, L.sky_zenith, std::sqrt(up)) : L.sky_horizon;
+    // Angle from the moon's centre (small-angle form of the chord length).
+    const float th = std::sqrt(max0(2.0f * (1.0f - dot(dir, key_dir))));
+    const float h1 = th * (1.0f / 0.05f), h2 = th * (1.0f / 0.3f);
+    c += L.key_color * (0.4f / (1.0f + h1 * h1) + 0.08f / (1.0f + h2 * h2));
+    constexpr float kMoonRadius = 0.021f; // radians; larger than life
+    if (th < kMoonRadius * 1.1f) {
+        const Vec3 ref = std::fabs(key_dir.y) < 0.9f ? Vec3{0, 1, 0} : Vec3{1, 0, 0};
+        const Vec3 mr = normalize(cross(key_dir, ref)), mu = cross(mr, key_dir);
+        const float mx = dot(dir, mr) * (1.0f / kMoonRadius), my = dot(dir, mu) * (1.0f / kMoonRadius);
+        const float r2 = mx * mx + my * my;
+        const float disc = 1.0f - smoothstep(0.9f, 1.0f, std::sqrt(r2));
+        const float maria = smoothstep(0.42f, 0.72f, value_noise2(mx * 1.7f + 3.1f, my * 1.7f + 1.3f));
+        const float grain = value_noise2(mx * 6.0f + 9.0f, my * 6.0f);
+        const float limb = 0.72f + 0.28f * std::sqrt(max0(1.0f - r2));
+        const float lum = (L.key_color.x + L.key_color.y + L.key_color.z) * (1.0f / 3.0f);
+        const Vec3 tint = L.key_color * 0.35f + Vec3{lum, lum, lum} * 0.65f;
+        const Vec3 moon = tint * (L.moon_brightness * limb * (1.0f - 0.38f * maria) * (0.9f + 0.2f * grain));
+        c = lerp(c, moon, disc);
+    }
+    if (up <= 0.0f) return c;
+    const float above = smoothstep(0.0f, 0.3f, up);
+    const float moonlit = smoothstep(0.08f, 0.5f, th); // the moon washes out the stars around it
+    // Milky Way: a dusty band along a great circle with a dark rift.
+    const Vec3 band_n{0.53f, 0.42f, -0.736f};
+    const float b = dot(dir, band_n);
+    const float band = std::exp(-b * b * 14.0f);
+    const float dust = fbm2(dir.x * 7.0f + dir.y * 2.0f, dir.z * 7.0f - dir.y * 3.0f);
+    const float rift = 1.0f - 0.7f * std::exp(-(b - 0.04f) * (b - 0.04f) * 600.0f) * smoothstep(0.4f, 0.6f, dust);
+    c += Vec3{0.012f, 0.014f, 0.02f} * (L.stars * band * smoothstep(0.3f, 0.85f, dust) * rift * above * moonlit);
+
+    const float ax = std::fabs(dir.x), ay = std::fabs(dir.y), az = std::fabs(dir.z);
+    i32 face;
+    float u, v, major;
+    if (ax >= ay && ax >= az) {
+        face = dir.x > 0.0f ? 0 : 1;
+        u = dir.y;
+        v = dir.z;
+        major = ax;
+    } else if (ay >= az) {
+        face = 2;
+        u = dir.x;
+        v = dir.z;
+        major = ay;
+    } else {
+        face = dir.z > 0.0f ? 4 : 5;
+        u = dir.x;
+        v = dir.y;
+        major = az;
+    }
+    constexpr float kCells = 150.0f; // per unit of the cube face: ~0.4 degree cells
+    const float su = u * (kCells / major), sv = v * (kCells / major);
+    const float cu = std::floor(su), cv = std::floor(sv);
+    const u32 h = hash3i(i32(cu), i32(cv), face + 101);
+    if (hash_unit(h) < 0.045f + 0.12f * band) {
+        const u32 hp = hash3i(i32(h & 0xFFFFu), i32(h >> 16), 7);
+        const float ox = su - cu - (0.3f + 0.4f * hash_unit(hp));
+        const float oy = sv - cv - (0.3f + 0.4f * hash_unit(hp >> 8));
+        const float fall = max0(1.0f - (ox * ox + oy * oy) * (1.0f / (0.2f * 0.2f)));
+        const float mag = hash_unit(hash3i(i32(hp & 0xFFFFu), 3, 11));
+        const float m2 = mag * mag;
+        const float bright = 0.12f + 3.5f * m2 * m2 * m2;
+        const float tw = 0.75f + 0.25f * std::sin(L.time * (2.0f + 3.0f * mag) + 6.2832f * hash_unit(hp >> 4));
+        const Vec3 tint = lerp(Vec3{1.0f, 0.78f, 0.6f}, Vec3{0.72f, 0.82f, 1.0f}, hash_unit(hp >> 12));
+        c += tint * (L.stars * bright * fall * fall * tw * above * moonlit);
+    }
+    return c;
+}
+
 Vec3 sky_color(const ShadeFrame& f, Vec3 dir, Vec3 key_dir) {
     const Lighting& L = f.lighting;
     const float up = dir.y;
+    if (L.stars > 0.0f) return night_sky(L, dir, key_dir);
     if (L.cloud_cover > 0.0f && up > 0.0f) return cloudy_sky(L, dir, key_dir);
     Vec3 c = up > 0.0f ? lerp(L.sky_horizon, L.sky_zenith, std::sqrt(up)) : L.sky_horizon;
     const float sun = max0(dot(dir, key_dir));
@@ -170,13 +262,14 @@ TW_FORCEINLINE float fract(float x) { return x - std::floor(x); }
 
 float point_visibility(const ShadowFrame& s, const float* depth, Vec3 d, float dist, Vec3 n);
 
-// Diffuse + Blinn specular from the scene's point lights, with a smooth windowed inverse-square
-// falloff that reaches exactly zero at the light's radius. Lights with a cube map are shadowed
-// where they light the surface (n.l > 0).
-TW_FORCEINLINE Vec3 point_lights(const Lighting& L, const ShadowFrame& sf, Vec3 pos, Vec3 n, Vec3 v,
+// Diffuse + Blinn specular from the scene's point lights in `mask` (the tile's, see tile_lights),
+// with a smooth windowed inverse-square falloff that reaches exactly zero at the light's radius.
+// Lights with a cube map are shadowed where they light the surface (n.l > 0).
+TW_FORCEINLINE Vec3 point_lights(const Lighting& L, const ShadowFrame& sf, u32 mask, Vec3 pos, Vec3 n, Vec3 v,
                                  Vec3 albedo, float spec_k) {
     Vec3 sum{};
-    for (u32 i = 0; i < L.point_count; ++i) {
+    for (; mask; mask &= mask - 1) {
+        const u32 i = u32(std::countr_zero(mask));
         const PointLight& pl = L.points[i];
         const Vec3 d = pl.position - pos;
         const float d2 = dot(d, d);
@@ -322,7 +415,10 @@ struct PointConsts {
     Vec3 key_dir, fill_dir;   // normalized
     Vec3 amb_ground, amb_sky; // hemispheric ambient, Lighting::ambient_scale applied
     float inv_w, inv_h;       // 2 / width, 2 / height: pixel -> NDC
+    u32 lit_mask = 0;         // point lights that can light a surface in this tile
+    u32 scatter_mask = 0;     // point lights whose halo a view ray in this tile can cross
 };
+static_assert(kMaxPointLights <= 32, "light masks are 32-bit");
 
 TW_FORCEINLINE PointConsts point_consts(const ShadeFrame& f) {
     const Lighting& L = f.lighting;
@@ -489,6 +585,229 @@ TW_NOINLINE Shaded shade_jungle_ground(const MaterialDesc& m, const Surface& s) 
     return {albedo * s.light + s.key * (spec_k * s.spec), albedo, n, spec_k};
 }
 
+// Bump-mapped ashlar (ShadingModel::kMasonry). The relief is a height field over the face's
+// plane: per block a bevelled, chipped border, a slight dome and tilt, and a rough surface; the
+// shading normal follows its analytic gradient, so grazing torchlight picks out every joint.
+TW_NOINLINE Shaded shade_masonry(const MaterialDesc& m, const Surface& s) {
+    const Vec3 pos = s.pos, n = s.n;
+    const float dist = s.dist;
+    const float ax = std::fabs(n.x), ay = std::fabs(n.y), az = std::fabs(n.z);
+    const bool flat = ay > 0.7f; // floors, ceilings, sills
+    const i32 axis = flat ? 2 : (ax > az ? 0 : 1);
+    // Directions of increasing u and v in the face's plane.
+    const Vec3 tu = axis == 0 ? Vec3{0, 0, 1} : Vec3{1, 0, 0};
+    const Vec3 tv = flat ? Vec3{0, 0, 1} : Vec3{0, 1, 0};
+    const float u = axis == 0 ? pos.z : pos.x;
+    const float v = flat ? pos.z : pos.y;
+    const bool pave = flat && m.param[2] > 0.0f;
+    const float ch = pave ? 0.75f * m.param[2] : m.param[0];
+    const float bl0 = pave ? m.param[2] : m.param[1];
+
+    // Rows of random block length and offset.
+    const float row = std::floor(v / ch);
+    const i32 ri = i32(row);
+    const u32 hr = hash3i(ri, 0x3d1, axis);
+    const float bl = bl0 * (0.75f + 0.5f * hash_unit(hr));
+    const float uu = u / bl + hash_unit(hr >> 7);
+    const float col = std::floor(uu);
+    const float fu = uu - col, fv = v / ch - row;
+    const u32 bh = hash3i(ri, i32(col), axis + 31);
+    const u32 bh2 = hash3i(i32(bh & 0xFFFFu), ri, axis + 57);
+
+    // Distance to the block border (world units) and its gradient in (u, v); chipped arrises.
+    const float du = std::min(fu, 1.0f - fu) * bl, dv = std::min(fv, 1.0f - fv) * ch;
+    const bool along_u = du < dv;
+    float e = along_u ? du : dv;
+    float egu = along_u ? (fu < 0.5f ? 1.0f : -1.0f) : 0.0f;
+    float egv = along_u ? 0.0f : (fv < 0.5f ? 1.0f : -1.0f);
+    float cgx, cgy;
+    const float chip = value_noise2_grad(u * 11.0f, v * 11.0f, axis + 3, cgx, cgy) - 0.5f;
+    e += 0.024f * chip;
+    egu += 0.024f * 11.0f * cgx;
+    egv += 0.024f * 11.0f * cgy;
+
+    // Relief and fine texture fade out before they would alias (MSAA does not filter them).
+    const float fade = 1.0f - smoothstep(14.0f, 45.0f, dist);
+    const float jfade = 1.0f - smoothstep(35.0f, 90.0f, dist);
+    const float bev = std::clamp(0.2f * std::min(ch, bl), 0.02f, 0.06f);
+    const float t = clamp01((e - 0.012f) / bev);
+    const float prof = t * t * (3.0f - 2.0f * t); // 0 in the mortar, 1 on the block face
+    const float dprof = t > 0.0f && t < 1.0f ? 6.0f * t * (1.0f - t) / bev : 0.0f;
+
+    const float depth = m.rim;
+    float gu = depth * dprof * egu, gv = depth * dprof * egv;
+    const float cu = 2.0f * fu - 1.0f, cv = 2.0f * fv - 1.0f;
+    const float dome = depth * 0.8f * prof;
+    gu += dome * (-4.0f * cu / bl) * (1.0f - cv * cv);
+    gv += dome * (-4.0f * cv / ch) * (1.0f - cu * cu);
+    gu += prof * (hash_unit(bh >> 3) - 0.5f) * 0.1f;
+    gv += prof * (hash_unit(bh2 >> 5) - 0.5f) * 0.1f;
+    float rgx, rgy, r2x, r2y;
+    const float rough = value_noise2_grad(u * 5.0f + 31.7f * hash_unit(bh), v * 5.0f, axis + 5, rgx, rgy);
+    value_noise2_grad(u * 19.0f, v * 19.0f, axis + 9, r2x, r2y);
+    const float rk = 0.045f + 0.07f * (1.0f - prof); // mortar is rougher
+    gu += rk * (rgx + 0.7f * r2x);
+    gv += rk * (rgy + 0.7f * r2y);
+    const Vec3 nb = normalize(n - (tu * gu + tv * gv) * fade);
+
+    // Albedo: per-block tone and hue, mottling, recessed mortar, soot and damp.
+    const float tone = 0.76f + 0.42f * hash_unit(bh);
+    const Vec3 hue = lerp(Vec3{1.06f, 0.99f, 0.9f}, Vec3{0.93f, 0.98f, 1.06f}, hash_unit(bh2));
+    const float mott = 0.82f + 0.36f * value_noise3(pos * 1.9f);
+    const Vec3 stone = m.base * hue * (tone * mott * (0.92f + 0.16f * rough));
+    const Vec3 mortar = m.rim_color * (0.8f + 0.4f * rough);
+    const float face = 1.0f - (1.0f - prof) * jfade;
+    Vec3 albedo = lerp(mortar, stone, face);
+    if (m.param[3] > 0.0f && !flat) {
+        const float g = value_noise3(pos * 0.35f + Vec3{7.1f, 0.0f, 3.3f});
+        const float soot = m.param[3] * smoothstep(4.0f, 11.0f, pos.y + 2.5f * g);
+        const float damp = m.param[3] * (1.0f - smoothstep(0.0f, 1.3f, pos.y + 0.6f * g));
+        albedo = albedo * ((1.0f - 0.6f * soot) * (1.0f - 0.3f * damp));
+    }
+
+    // The geometric face decides whether the key light reaches it at all (its shadow lookup is
+    // skipped for faces turned away), the bumped normal how much.
+    const float ndl = dot(n, s.key_dir) > 0.0f ? max0(dot(nb, s.key_dir)) : 0.0f;
+    const float spec_b = pow64(max0(dot(nb, normalize(s.key_dir + s.v))));
+    const float spec_k = m.specular * face * (0.4f + 0.9f * hash_unit(bh2 >> 9)) * (pave ? 1.6f : 1.0f);
+    const float cavity = 0.65f + 0.35f * (1.0f - (1.0f - prof) * fade);
+    const Vec3 c = albedo * (s.ambient * cavity + s.key * ndl + s.fill) + s.key * (spec_k * spec_b);
+    return {c, albedo, nb, spec_k};
+}
+
+// Wood grain along a world axis (ShadingModel::kWood), optionally in planks.
+TW_NOINLINE Shaded shade_wood(const MaterialDesc& m, const Surface& s) {
+    const Vec3 pos = s.pos, n = s.n;
+    const i32 axis = i32(m.param[0]);
+    const float along = axis == 0 ? pos.x : (axis == 1 ? pos.y : pos.z);
+    const float a = axis == 0 ? pos.y : pos.x;
+    const float b = axis == 2 ? pos.y : pos.z;
+    const float fade = 1.0f - smoothstep(8.0f, 30.0f, s.dist);
+    const float f = m.param[1];
+    const float g = value_noise2(along * 0.45f, (a + 0.73f * b) * f);
+    const float g2 = value_noise2(along * 2.3f + 7.0f, (0.6f * a + b) * f * 3.1f);
+    float tone = 0.66f + 0.5f * g + 0.35f * (g2 - 0.5f) * fade;
+    float seam = 0.0f;
+    if (m.param[2] > 0.0f) {
+        // Planks across the in-plane coordinate perpendicular to the grain.
+        const float na = axis == 0 ? std::fabs(n.y) : std::fabs(n.x);
+        const float nbc = axis == 2 ? std::fabs(n.y) : std::fabs(n.z);
+        const float pc = (na < nbc ? a : b) / m.param[2];
+        const float pi = std::floor(pc), fp = pc - pi;
+        const float gap = std::min(fp, 1.0f - fp) * m.param[2];
+        seam = (1.0f - smoothstep(0.004f, 0.012f + s.dist * 0.0012f, gap)) *
+               (1.0f - smoothstep(25.0f, 60.0f, s.dist));
+        tone *= 0.8f + 0.4f * hash_unit(hash3i(i32(pi), axis, 401));
+    }
+    const Vec3 albedo = m.base * (tone * (1.0f - 0.75f * seam));
+    const float spec_k = m.specular * (1.0f - seam);
+    return {albedo * s.light + s.key * (spec_k * s.spec), albedo, n, spec_k};
+}
+
+// Polished metal (ShadingModel::kPolished): Schlick fresnel over a mirrored, horizon-weighted
+// surround plus sharp highlights of the key and point lights. Includes the point lights.
+TW_NOINLINE Vec3 shade_polished(const MaterialDesc& m, const ShadeFrame& f, u32 mask, const Surface& s) {
+    const Lighting& L = f.lighting;
+    const Vec3 n = s.n, v = s.v;
+    const float k = 1.0f - max0(dot(n, v));
+    const float k2 = k * k;
+    const Vec3 fres = m.base + (Vec3{1.0f, 1.0f, 1.0f} - m.base) * (k2 * k2 * k);
+    // The mirrored surroundings: a bright band around the horizon (lit walls) broken into patches
+    // by noise over the reflection direction, so features slide across curved plate as it turns;
+    // a dim floor below and a dark roof above.
+    const Vec3 r = n * (2.0f * dot(n, v)) - v;
+    const float horizon = 1.0f - std::fabs(r.y);
+    const float h2 = horizon * horizon;
+    const float patches = smoothstep(0.3f, 0.75f, value_noise3(r * 2.6f + Vec3{5.0f, 1.0f, 3.0f}));
+    const float floor_k = r.y < 0.0f ? 0.12f : 0.02f;
+    const Vec3 env = m.rim_color * (m.rim * s.ao * (floor_k + 1.3f * h2 * h2 * patches)) + s.ambient;
+    auto lobes = [&](Vec3 l) {
+        const float x = max0(dot(n, normalize(l + v)));
+        const float x64 = pow64(x);
+        const float x2 = x * x, x4 = x2 * x2, x8 = x4 * x4, x16 = x8 * x8;
+        return (x64 * x64) * (x64 * x64) + 0.12f * (x16 * x16); // ^256 mirror image, ^32 glare
+    };
+    Vec3 hl = dot(n, s.key_dir) > 0.0f ? s.key * lobes(s.key_dir) : Vec3{};
+    for (; mask; mask &= mask - 1) {
+        const u32 i = u32(std::countr_zero(mask));
+        const PointLight& pl = L.points[i];
+        const Vec3 d = pl.position - s.pos;
+        const float d2 = dot(d, d);
+        const float r2 = pl.radius * pl.radius;
+        if (d2 >= r2) continue;
+        const float inv_dist = 1.0f / std::sqrt(d2);
+        const Vec3 l = d * inv_dist;
+        if (!(dot(n, l) > 0.0f)) continue;
+        const float x = 1.0f - d2 / r2;
+        float w = x * x / (1.0f + d2);
+        if (f.shadow.point_depth[i]) w *= point_visibility(f.shadow, f.shadow.point_depth[i], -d, d2 * inv_dist, n);
+        hl += pl.color * (w * lobes(l));
+    }
+    return fres * (env + hl * m.specular) + m.base * (s.light * 0.04f);
+}
+
+// Flame (ShadingModel::kFlame): unlit, rising turbulence, hot core facing the eye.
+TW_NOINLINE Vec3 shade_flame(const MaterialDesc& m, const Surface& s, float time) {
+    const float ndv = max0(dot(s.n, s.v));
+    const Vec3 q = s.pos * 9.0f + Vec3{0.0f, -time * 7.0f, 0.0f};
+    const float turb = 0.6f * value_noise3(q) + 0.4f * value_noise3(q * 2.3f + Vec3{3.0f, -time * 5.0f, 0.0f});
+    const float core = smoothstep(0.25f, 1.0f, ndv) * (0.45f + 0.55f * turb);
+    const Vec3 col = lerp(m.rim_color, m.base, core);
+    const float c2 = core * core;
+    return col * (m.param[0] * (0.3f + 0.9f * turb)) + Vec3{1.0f, 0.9f, 0.7f} * (m.param[1] * c2 * c2);
+}
+
+// atan2 from a minimax polynomial on [0, 1] (error ~1e-5 rad) and octant folding: plain float
+// arithmetic, several times cheaper than std::atan2, accurate enough for the halos below.
+TW_FORCEINLINE float fast_atan2(float y, float x) {
+    const float ax = std::fabs(x), ay = std::fabs(y);
+    const bool steep = ay > ax;
+    const float z = (steep ? ax : ay) / std::max(steep ? ay : ax, 1e-30f);
+    const float z2 = z * z;
+    float a = z * (0.99997726f + z2 * (-0.33262347f + z2 * (0.19354346f + z2 * (-0.11643287f +
+                                                                              z2 * (0.05265332f - 0.0117212f * z2)))));
+    a = steep ? 0.5f * kPi - a : a;
+    a = x < 0.0f ? kPi - a : a;
+    return y < 0.0f ? -a : a;
+}
+
+// Light of the point lights scattered towards the eye by the air along the view ray `dir`, from
+// the camera to distance `len` (Lighting::point_scatter). Per light, the integral of 1/d^2 along
+// the ray inside the light's scattering sphere in closed form (an arctangent), faded to zero at
+// the sphere's edge, and dropped where the ray's closest point to the light is in its shadow.
+TW_NOINLINE Vec3 point_scatter(const ShadeFrame& f, u32 mask, Vec3 dir, float len) {
+    const Lighting& L = f.lighting;
+    Vec3 sum{};
+    for (; mask; mask &= mask - 1) {
+        const u32 i = u32(std::countr_zero(mask));
+        const PointLight& pl = L.points[i];
+        const Vec3 to = pl.position - f.camera_pos;
+        const float tc = dot(to, dir);
+        const float h2 = max0(dot(to, to) - tc * tc);
+        const float reach = pl.radius * L.point_scatter_reach;
+        const float r2 = reach * reach;
+        if (h2 >= r2) continue;
+        const float half = std::sqrt(r2 - h2);
+        const float s0 = max0(tc - half), s1 = std::min(len, tc + half);
+        if (!(s1 > s0)) continue;
+        const float inv_h = 1.0f / std::sqrt(h2 + 0.0025f); // 5 cm core keeps it finite
+        const float w = 1.0f - h2 / r2;
+        // Fades out as the camera itself enters the halo: there the integral is large in every
+        // direction and would wash the whole view out like fog.
+        const float near = smoothstep(0.2f, 0.7f, length(to) / reach);
+        // atan(b) - atan(a) as one arctangent (b > a).
+        const float a = (s0 - tc) * inv_h, b = (s1 - tc) * inv_h;
+        float in = fast_atan2(b - a, 1.0f + a * b) * inv_h * (w * w * near);
+        if (f.shadow.point_depth[i]) {
+            const Vec3 d = f.camera_pos + dir * std::clamp(tc, s0, s1) - pl.position;
+            const float dl = length(d);
+            if (dl > 1e-3f) in *= point_visibility(f.shadow, f.shadow.point_depth[i], d, dl, Vec3{});
+        }
+        sum += pl.color * in;
+    }
+    return sum * L.point_scatter;
+}
+
 TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chunk_setups,
                                 const PointConsts& pc, u32 id, float sx, float sy, i32 px, i32 py) {
     const Lighting& L = f.lighting;
@@ -498,7 +817,9 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
         const float ndc_y = 1.0f - sy * pc.inv_h;
         const Vec3 dir = normalize(f.cam_forward + f.cam_right * (ndc_x * f.tan_half_fovy * f.aspect) +
                                    f.cam_up * (ndc_y * f.tan_half_fovy));
-        return sky_color(f, dir, key_dir);
+        const Vec3 sky = sky_color(f, dir, key_dir);
+        if (pc.scatter_mask) return sky + point_scatter(f, pc.scatter_mask, dir, 1e4f);
+        return sky;
     }
 
     const TriSetup& t = chunk_setups[id >> kTriIdLocalBits][id & ((1u << kTriIdLocalBits) - 1)];
@@ -519,7 +840,7 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     // emissive surfaces. Water shades with its own wave normal, so it always looks up.
     float sun = 1.0f;
     const float sun_from = m.model == ShadingModel::kFoliage ? -0.4f : 0.0f;
-    if (f.shadow.cascades != 0 && m.model != ShadingModel::kEmissive &&
+    if (f.shadow.cascades != 0 && m.model != ShadingModel::kEmissive && m.model != ShadingModel::kFlame &&
         (dot(n, key_dir) > sun_from || m.model == ShadingModel::kWater))
         sun = sun_visibility(f.shadow, pos, n);
     const Vec3 key = L.key_color * sun;
@@ -531,7 +852,8 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     // Ambient occlusion darkens the light standing in for indirect bounce: the sky
     // hemisphere and the fill. Water reflects the sky instead; emissive is unlit.
     float ao = 1.0f;
-    if (f.ao.ao && m.model != ShadingModel::kWater && m.model != ShadingModel::kEmissive)
+    if (f.ao.ao && m.model != ShadingModel::kWater && m.model != ShadingModel::kEmissive &&
+        m.model != ShadingModel::kFlame)
         ao = ssao_at(f.ao, px, py, w);
     const Vec3 ambient = lerp(pc.amb_ground, pc.amb_sky, n.y * 0.5f + 0.5f) * ao;
     const Vec3 fill = L.fill_color * (n_dot_f * ao);
@@ -541,6 +863,7 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     Vec3 albedo = m.base; // for point lights
     Vec3 pl_normal = n;
     float spec_k = m.specular;
+    bool point_lit = true; // false: the material added the point lights itself (or is unlit)
     switch (m.model) {
     case ShadingModel::kChecker: {
         const int cx = static_cast<int>(std::floor(pos.x));
@@ -648,6 +971,24 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
         spec_k = r.spec_k;
         break;
     }
+    case ShadingModel::kMasonry:
+    case ShadingModel::kWood: {
+        const Surface surf{pos, n, v, dist, key, key_dir, ambient, fill, light, spec, ao};
+        const Shaded r = m.model == ShadingModel::kMasonry ? shade_masonry(m, surf) : shade_wood(m, surf);
+        c = r.c;
+        albedo = r.albedo;
+        pl_normal = r.normal;
+        spec_k = r.spec_k;
+        break;
+    }
+    case ShadingModel::kPolished:
+    case ShadingModel::kFlame: {
+        const Surface surf{pos, n, v, dist, key, key_dir, ambient, fill, light, spec, ao};
+        c = m.model == ShadingModel::kPolished ? shade_polished(m, f, pc.lit_mask, surf)
+                                               : shade_flame(m, surf, L.time);
+        point_lit = false;
+        break;
+    }
     case ShadingModel::kCrystal: {
         const float rb = 1.0f - max0(dot(n, v));
         c = m.base * (light * 0.6f + Vec3{m.param[0], m.param[0], m.param[0]}) + key * (m.specular * spec) +
@@ -674,7 +1015,7 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     }
     }
 
-    if (L.point_count) c += point_lights(L, f.shadow, pos, pl_normal, v, albedo, spec_k);
+    if (pc.lit_mask && point_lit) c += point_lights(L, f.shadow, pc.lit_mask, pos, pl_normal, v, albedo, spec_k);
 
     float fog;
     if (L.fog_height_falloff > 0.0f) {
@@ -695,6 +1036,7 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
         fog_color += L.key_color * (L.fog_sun_scatter * s);
     }
     c = lerp(fog_color, c, fog);
+    if (pc.scatter_mask) c += point_scatter(f, pc.scatter_mask, -v, dist);
     return c;
 }
 } // namespace
@@ -739,12 +1081,81 @@ TW_NOINLINE u32 resolve_edge_pixel(const ShadeFrame& f, const TriSetup* const* c
     return quantize(acc * (1.0f / float(kMaxSamples)), lut);
 }
 
+// Point lights that can reach a surface (lit) or a view ray (scatter) in the tile at (x0, y0), as
+// bit masks. Each light's sphere (its radius, or its scattering reach) is tested against the
+// tile's sub-frustum, widened by a pixel for the MSAA samples, and against the view-depth range of
+// the tile's samples: shading positions lie inside both. The tests are conservative and carry
+// margins, so a culled light is one every pixel would have skipped (d >= radius, or no part of the
+// view ray inside the reach): the result is bit-identical to looping over all lights.
+void tile_lights(const ShadeFrame& f, const float* const* tile_depth, u32 samples, i32 x0, i32 y0,
+                 PointConsts& pc) {
+    const Lighting& L = f.lighting;
+    pc.lit_mask = pc.scatter_mask = 0;
+    if (L.point_count == 0) return;
+    // Nearest and farthest sample (reverse-Z: larger is nearer, 0 is the sky). Depths are never
+    // negative, so their bit patterns order like the values: an integer min/max reduction, which
+    // vectorizes (a float one does not without fast-math).
+    auto bits = [](float x) {
+        u32 b;
+        std::memcpy(&b, &x, sizeof b);
+        return b;
+    };
+    u32 hi = 0u, lo = bits(1.0f);
+    for (u32 s = 0; s < samples; ++s) {
+        const float* TW_RESTRICT d = tile_depth[s];
+        for (u32 i = 0; i < kTilePixels; ++i) {
+            const u32 b = bits(d[i]);
+            hi = std::max(hi, b);
+            lo = std::min(lo, b);
+        }
+    }
+    float dnear, dfar;
+    std::memcpy(&dnear, &hi, sizeof dnear);
+    std::memcpy(&dfar, &lo, sizeof dfar);
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    const float z_min = dnear > 0.0f ? f.near_z / dnear : kInf;
+    const float z_max = dfar > 0.0f ? f.near_z / dfar : kInf;
+
+    const float sx = f.tan_half_fovy * f.aspect * pc.inv_w, sy = f.tan_half_fovy * pc.inv_h;
+    auto ray = [&](float px, float py) {
+        return f.cam_forward + f.cam_right * (px * sx - f.tan_half_fovy * f.aspect) +
+               f.cam_up * (f.tan_half_fovy - py * sy);
+    };
+    const float xa = float(x0 - 1), xb = float(x0 + i32(kTileSize) + 1);
+    const float ya = float(y0 - 1), yb = float(y0 + i32(kTileSize) + 1);
+    const Vec3 c00 = ray(xa, ya), c10 = ray(xb, ya), c11 = ray(xb, yb), c01 = ray(xa, yb);
+    const Vec3 mid = ray(0.5f * (xa + xb), 0.5f * (ya + yb));
+    Vec3 planes[4] = {cross(c00, c10), cross(c10, c11), cross(c11, c01), cross(c01, c00)};
+    for (Vec3& p : planes) {
+        p = normalize(p);
+        if (dot(p, mid) < 0.0f) p = -p;
+    }
+    for (u32 i = 0; i < L.point_count; ++i) {
+        const PointLight& pl = L.points[i];
+        const Vec3 c = pl.position - f.camera_pos;
+        const float zc = dot(c, f.cam_forward);
+        auto in_frustum = [&](float r) {
+            return dot(planes[0], c) >= -r && dot(planes[1], c) >= -r && dot(planes[2], c) >= -r &&
+                   dot(planes[3], c) >= -r;
+        };
+        const float r = pl.radius * 1.01f + 0.05f;
+        if (dnear > 0.0f && zc + r >= z_min * 0.98f && zc - r <= z_max * 1.02f && in_frustum(r))
+            pc.lit_mask |= 1u << i;
+        if (L.point_scatter > 0.0f) {
+            const float rs = pl.radius * L.point_scatter_reach * 1.01f + 0.05f;
+            if (zc + rs >= 0.0f && zc - rs <= z_max * 1.02f && in_frustum(rs)) pc.scatter_mask |= 1u << i;
+        }
+    }
+}
+
 template <u32 kSamples>
 u32 shade_tile_impl(const ShadeFrame& f, const TriSetup* const* chunk_setups,
-                    const u32* const* tile_visibility, u32* color, u32 stride, i32 tile_x0, i32 tile_y0) {
+                    const u32* const* tile_visibility, const float* const* tile_depth, u32* color, u32 stride,
+                    i32 tile_x0, i32 tile_y0) {
     const u8* lut = srgb_lut().data();
     const float exposure = f.lighting.exposure;
-    const PointConsts pc = point_consts(f);
+    PointConsts pc = point_consts(f);
+    tile_lights(f, tile_depth, kSamples, tile_x0, tile_y0, pc);
 
     const i32 x_end = std::min(tile_x0 + i32(kTileSize), i32(f.width));
     const i32 y_end = std::min(tile_y0 + i32(kTileSize), i32(f.height));
@@ -779,12 +1190,12 @@ u32 shade_tile_impl(const ShadeFrame& f, const TriSetup* const* chunk_setups,
 } // namespace
 
 u32 shade_tile(const ShadeFrame& f, const TriSetup* const* chunk_setups, const u32* const* tile_visibility,
-               u32 samples, u32* color, u32 stride, i32 tile_x0, i32 tile_y0) {
+               const float* const* tile_depth, u32 samples, u32* color, u32 stride, i32 tile_x0, i32 tile_y0) {
     TW_ASSERT(samples == 1 || samples == kMaxSamples);
-    return samples == 1
-               ? shade_tile_impl<1>(f, chunk_setups, tile_visibility, color, stride, tile_x0, tile_y0)
-               : shade_tile_impl<kMaxSamples>(f, chunk_setups, tile_visibility, color, stride, tile_x0,
-                                              tile_y0);
+    return samples == 1 ? shade_tile_impl<1>(f, chunk_setups, tile_visibility, tile_depth, color, stride,
+                                             tile_x0, tile_y0)
+                        : shade_tile_impl<kMaxSamples>(f, chunk_setups, tile_visibility, tile_depth, color,
+                                                       stride, tile_x0, tile_y0);
 }
 
 } // namespace tw

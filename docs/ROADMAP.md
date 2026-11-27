@@ -34,14 +34,25 @@ presenters, tests (fill rule, clipping, determinism), benchmark, CI.
       and the upsample in shading (−7 ms of the +15 ms single-thread cost on sanctuary is there)
 - [ ] Textures with mipmapping (trilinear, cache-friendly tiled/swizzled storage)
 - [ ] Bloom + filmic post chain, per-tile where possible
-- [ ] Normal mapping, simple PBR (GGX) materials
+- [x] Procedural bump mapping (`kMasonry`: analytic height-field gradient, no textures)
+- [ ] Normal mapping from textures, simple PBR (GGX) materials
+- [x] Point-light halos in closed form (`Lighting::point_scatter`); night sky with moon and stars
+- [x] Tiled point-light culling (sub-frustum + depth range per tile, bit-identical)
+- [ ] Shadowed volumetric light: moonlight shafts through windows (ray-march the cascades at
+      half resolution, blur like SSAO)
 
 ## Milestone 4 — demo
 - [ ] Scene/timeline system, camera paths (`Scene` interface + `--scene` exist; no timeline yet)
 - [x] Larger scenes: `sanctuary` (procedural terrain, water, forest, ruins, point lights, ~244k triangles),
-      `jungle` (lost city in a rainforest: procedural masonry and foliage materials, clouds, ~0.9M triangles)
+      `jungle` (lost city in a rainforest: procedural masonry and foliage materials, clouds, ~0.9M triangles),
+      `castle` (moonlit castle: great hall, 16 shadowed torch lights, patrolling guards, a camera
+      path through hall and courtyard, ~235k triangles)
 - [ ] `jungle` cost: per-cluster culling for the merged foliage (most of its 0.9M triangles are
       off-screen or behind the canopy), cheaper leaf shading (6 noise lookups per pixel), shadow
       proxies for palm fronds
+- [ ] `castle` cost: shading is ~90% of its frame. Halos (~20%) and point lights (~25%) still run
+      several lights per pixel in the hall; candidates: halos at half resolution with a
+      depth-aware upsample, cube-map lookups in SoA packets, fewer lights per tile by also testing
+      the tile's surfaces against each light's cube-map shadow (skip tiles fully in shadow)
 - [ ] Instanced geometry without merging (per-instance transform of shared meshes in one pass)
 - [ ] Dynamic resolution to hold a frame-time target

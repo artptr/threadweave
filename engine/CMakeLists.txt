@@ -8,6 +8,7 @@ add_library(threadweave STATIC
     render/ssao.cpp
     render/pipeline.cpp
     render/image_io.cpp
+    demo/castle_scene.cpp
     demo/demo_scene.cpp
     demo/jungle_scene.cpp
     demo/sanctuary_scene.cpp

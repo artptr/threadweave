@@ -23,7 +23,7 @@ public:
 };
 
 // Comma-separated list of the names make_scene accepts.
-inline constexpr std::string_view kSceneNames = "sanctuary, knot, jungle";
+inline constexpr std::string_view kSceneNames = "sanctuary, knot, jungle, castle";
 
 // Builds a scene by name; nullptr if the name is unknown.
 std::unique_ptr<Scene> make_scene(std::string_view name);

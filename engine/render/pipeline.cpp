@@ -110,6 +110,7 @@ void Pipeline::render(std::span<const MeshInstance> instances, const Camera& cam
     shade.cam_up = cross(shade.cam_right, shade.cam_forward);
     shade.tan_half_fovy = std::tan(camera.fovy_radians * 0.5f);
     shade.aspect = aspect;
+    shade.near_z = camera.near_z;
     shade.width = fb.width();
     shade.height = fb.height();
 
@@ -554,9 +555,13 @@ void Pipeline::raster_and_shade(Framebuffer& fb, ShadeFrame& shade, const Camera
     };
     auto shade_one = [&](u32 tile) {
         const u32* vis[kMaxSamples];
-        for (u32 s = 0; s < samples; ++s) vis[s] = fb.tile_sample_visibility(tile, s);
+        const float* depth[kMaxSamples];
+        for (u32 s = 0; s < samples; ++s) {
+            vis[s] = fb.tile_sample_visibility(tile, s);
+            depth[s] = fb.tile_sample_depth(tile, s);
+        }
         Stopwatch sw;
-        tile_shaded[tile] = shade_tile(shade, chunk_ptrs_.data(), vis, samples, color, stride,
+        tile_shaded[tile] = shade_tile(shade, chunk_ptrs_.data(), vis, depth, samples, color, stride,
                                        i32(tile % tiles_x * kTileSize), i32(tile / tiles_x * kTileSize));
         tile_cpu_ms[usize(tile) * 3 + 1] = sw.elapsed_ms();
     };

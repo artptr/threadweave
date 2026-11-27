@@ -20,6 +20,14 @@ Demo scenes (`--scene NAME`):
   haze, under drifting clouds, with scarlet macaws circling the temple. Masonry, moss, soil and
   leaves are shaded procedurally (no textures). About 0.9M triangles, ~22 fps at 1280×720 on the
   same laptop (~31 fps with `--msaa 1`).
+- `castle`: a medieval castle on a moonlit night. A great hall with bump-mapped ashlar walls,
+  flagstones and a timber roof, a hearth, wall torches, suits of polished plate armour, weapon
+  trophies, banners and long tables; moonlight falls through its tall windows across the floor.
+  Outside: a cobbled courtyard with a well and a brazier, curtain walls, towers and a gatehouse,
+  wooded hills and a starry sky with the moon. Three guards patrol carrying torches whose light
+  casts moving shadows, and the camera flies a 96-second loop from the hall out over the courtyard
+  and back. 16 shadow-casting point lights with glowing halos in the smoky air. About 235k
+  triangles, ~25 fps at 1280×720 on the same laptop (~29 fps with `--msaa 1`).
 - `knot`: the milestone-1 scene, a 148k-triangle torus knot casting a shadow on a fogged checker
   ground, ~76 fps (~99 fps with `--msaa 1`).
   `tw_bench` uses it by default so numbers stay comparable (see [docs/PERFORMANCE.md](docs/PERFORMANCE.md)).
@@ -41,7 +49,8 @@ the samples are resolved after tonemapping.
 Sun shadows reuse the same setup, binning and tiled rasterizer, depth only, into cascaded
 orthographic shadow maps that are re-rendered every frame (between steps 1 and 2); shading
 filters them with a 4×4-texel PCF. Point lights can cast shadows too, through cube maps rendered
-in the same pass, and dense meshes can cast through a lower-detail shadow proxy. Screen-space
+in the same pass, and dense meshes can cast through a lower-detail shadow proxy. Up to 16 point
+lights are culled per tile against its sub-frustum and depth range before shading. Screen-space
 ambient occlusion runs between raster and shade at half resolution, from the depth plane and the
 visibility buffer's normals.
 
@@ -69,7 +78,8 @@ ctest --preset headless
 ```
 
 App options: `--scene NAME`, `--headless`, `--frames N`, `--threads N`, `--size WxH`, `--out DIR`,
-`--save-every K`, `--no-shadows`, `--no-ao`, `--msaa 1|4` (default 4). `tw_bench` also takes
+`--save-every K`, `--start SECONDS` (headless: scene time of the first frame), `--no-shadows`,
+`--no-ao`, `--msaa 1|4` (default 4). `tw_bench` also takes
 `--scene` (default `knot`), `--shadows 0|1`, `--ao 0|1` (both default 1) and `--msaa 1|4` (default 4).
 
 Other presets: `debug`, `relwithdebinfo`, `native` (adds `-march=native`, for local benchmarks only),
