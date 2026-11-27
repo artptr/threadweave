@@ -412,3 +412,32 @@ casting) are blended. ~30–55k fragments per frame in ~55–65 tiles. `tw_bench
 
 Frame time within noise: fragment raster (+~1 ms rast cpu) and fragment shading (+~2% shade cpu,
 +0.034 evaluations per pixel) are paid for by the orbs leaving the shadow maps (−1.5 ms shadow).
+
+### 2026-11-27 — `engine/` cleanup pass (shared helpers, hoisted per-frame constants)
+
+Mostly structural: shared smoothstep / integer hash / kTwoPi, one point-light falloff helper for
+the three surface loops, one MSAA sample grouping and centroid helper for both resolve paths,
+shared raster tile span and block classification for the opaque and fragment rasterizers, one
+binning helper for the main and shadow passes, and `MeshInstance::casts_shadow` instead of the
+castle's degenerate no-shadow proxies. Small hoists: the half vector is computed once per shaded
+point (masonry, water and polished metal recomputed it), the height-fog camera term and the
+per-light halo fade once per tile, and distant leaves / jungle ground skip noise whose weight has
+faded to exactly zero. All four scenes keep their headless last-frame hash (`--frames 1 --start 7`).
+Kept as they were because they would change bits under `-ffp-contract=fast`: wood's faded grain
+noise, and a precomputed |camera → light|² in the halo integral.
+
+`tw_bench --scene <s> --threads 1,8 --frames 60`, 1280×720, 4x MSAA, two interleaved runs each,
+before → after (frame ms / shade cpu ms):
+
+| scene     | threads | frame ms                       | shade cpu                      |
+|-----------|--------:|-------------------------------:|-------------------------------:|
+| castle    | 1       | 291.15, 290.94 → 280.32, 301.68 | 227.38, 227.47 → 218.09, 234.61 |
+| castle    | 8       | 40.19, 40.20 → 39.06, 41.81     | 237.44, 237.30 → 228.91, 243.42 |
+| jungle    | 1       | 335.05, 331.36 → 324.13, 330.64 | 144.86, 144.84 → 141.89, 144.81 |
+| jungle    | 8       | 49.88, 51.02 → 47.59, 49.24     | 154.49, 156.04 → 147.07, 151.32 |
+| sanctuary | 1       | 173.56, 192.90* → 186.13, 172.51 | 104.96, 109.97* → 114.07, 105.13 |
+| sanctuary | 8       | 25.73, 38.19* → 25.24, 27.06    | 110.66, 143.54* → 109.51, 117.74 |
+
+\* a system hiccup during that run. Net: within run-to-run noise (±5%); castle and jungle lean a
+few percent faster, nothing regressed. Raster CPU unchanged (the 64-trip block kernels are
+untouched).

@@ -19,18 +19,27 @@ inline void add_quad(Mesh& m, Vec3 a, Vec3 b, Vec3 c, Vec3 d, Vec3 out) {
     const u32 i = m.vertex_count();
     m.resize_vertices(i + 4);
     const Vec3 p[4] = {a, b, c, d};
-    for (u32 k = 0; k < 4; ++k) {
-        m.px[i + k] = p[k].x;
-        m.py[i + k] = p[k].y;
-        m.pz[i + k] = p[k].z;
-        m.nx[i + k] = n.x;
-        m.ny[i + k] = n.y;
-        m.nz[i + k] = n.z;
-    }
+    for (u32 k = 0; k < 4; ++k) m.set_vertex(i + k, p[k], n);
     const usize f = m.indices.size();
     m.indices.resize(f + 6);
     const u32 idx[6] = {i, i + 1, i + 2, i, i + 2, i + 3};
     for (u32 k = 0; k < 6; ++k) m.indices[f + k] = idx[k];
+}
+
+// Flat triangle; the winding is flipped if needed so the face points along `out`.
+inline void add_tri(Mesh& m, Vec3 a, Vec3 b, Vec3 c, Vec3 out) {
+    Vec3 n = normalize(cross(b - a, c - a));
+    if (dot(n, out) < 0.0f) {
+        std::swap(b, c);
+        n = -n;
+    }
+    const u32 i = m.vertex_count();
+    m.resize_vertices(i + 3);
+    const Vec3 p[3] = {a, b, c};
+    for (u32 k = 0; k < 3; ++k) m.set_vertex(i + k, p[k], n);
+    const usize f = m.indices.size();
+    m.indices.resize(f + 3);
+    for (u32 k = 0; k < 3; ++k) m.indices[f + k] = i + k;
 }
 
 // Triangle visible from both sides (leaves): two copies with opposite windings and normals.
@@ -39,15 +48,7 @@ inline void add_two_sided(Mesh& m, Vec3 a, Vec3 b, Vec3 c) {
     const u32 i = m.vertex_count();
     m.resize_vertices(i + 6);
     const Vec3 p[6] = {a, b, c, a, c, b};
-    for (u32 k = 0; k < 6; ++k) {
-        const Vec3 nk = k < 3 ? n : -n;
-        m.px[i + k] = p[k].x;
-        m.py[i + k] = p[k].y;
-        m.pz[i + k] = p[k].z;
-        m.nx[i + k] = nk.x;
-        m.ny[i + k] = nk.y;
-        m.nz[i + k] = nk.z;
-    }
+    for (u32 k = 0; k < 6; ++k) m.set_vertex(i + k, p[k], k < 3 ? n : -n);
     const usize f = m.indices.size();
     m.indices.resize(f + 6);
     for (u32 k = 0; k < 6; ++k) m.indices[f + k] = i + k;
@@ -73,21 +74,7 @@ inline void add_box(Mesh& m, Vec3 centre, Vec3 half, const Mat4& xf = Mat4::iden
 
 // Appends src scaled per axis by s, then transformed by xf (rigid + uniform scale).
 inline void append_scaled(Mesh& dst, const Mesh& src, Vec3 s, const Mat4& xf) {
-    const u32 base = dst.vertex_count();
-    dst.resize_vertices(base + src.vertex_count());
-    for (u32 i = 0; i < src.vertex_count(); ++i) {
-        const Vec3 p = transform_point(xf, {src.px[i] * s.x, src.py[i] * s.y, src.pz[i] * s.z});
-        const Vec3 n = normalize(transform_dir(xf, {src.nx[i] / s.x, src.ny[i] / s.y, src.nz[i] / s.z}));
-        dst.px[base + i] = p.x;
-        dst.py[base + i] = p.y;
-        dst.pz[base + i] = p.z;
-        dst.nx[base + i] = n.x;
-        dst.ny[base + i] = n.y;
-        dst.nz[base + i] = n.z;
-    }
-    const usize first = dst.indices.size();
-    dst.indices.resize(first + src.indices.size());
-    for (usize i = 0; i < src.indices.size(); ++i) dst.indices[first + i] = src.indices[i] + base;
+    append_mesh(dst, src, xf, s);
 }
 
 // Rotation taking +y to dir (unit).

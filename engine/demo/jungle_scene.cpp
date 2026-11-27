@@ -13,7 +13,6 @@ namespace {
 
 using demo::fbm;
 using demo::Rng;
-using demo::smoothstep;
 using demo::value_noise;
 
 constexpr float kGround = 4.0f; // valley floor and city level
@@ -22,7 +21,6 @@ constexpr float kWorldHalf = 260.0f;
 constexpr float kCanopyR = 100.0f; // beyond this radius the forest roof is modelled into the terrain
 constexpr float kPlazaTop = kGround + 0.25f;
 constexpr float kCenoteX = -38.0f, kCenoteZ = 50.0f, kCenoteR = 8.0f;
-constexpr float kTwoPi = 2.0f * kPi;
 
 // Main pyramid: nine tiers around the origin, stairs facing +z.
 constexpr u32 kMainTiers = 9;
@@ -109,10 +107,7 @@ float terrain_height(float x, float z) {
 }
 
 float terrain_normal_y(float x, float z) {
-    const float e = 0.5f;
-    const float dx = (terrain_height(x + e, z) - terrain_height(x - e, z)) / (2.0f * e);
-    const float dz = (terrain_height(x, z + e) - terrain_height(x, z - e)) / (2.0f * e);
-    return 1.0f / std::sqrt(dx * dx + 1.0f + dz * dz);
+    return demo::height_normal_y(terrain_height, x, z, 0.5f);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -139,10 +134,7 @@ Mesh make_blob(u32 rings, u32 segs, u32 seed, float shrink) {
     auto put = [&](u32 i, Vec3 d) {
         Vec3 p = d * (blob_radius(d, seed) * shrink);
         if (p.y < -0.35f) p.y = -0.35f + (p.y + 0.35f) * 0.45f;
-        m.px[i] = p.x;
-        m.py[i] = p.y;
-        m.pz[i] = p.z;
-        m.nx[i] = m.ny[i] = m.nz[i] = 0.0f;
+        m.set_vertex(i, p, {}); // normals are computed below
     };
     put(0, {0, 1, 0});
     for (u32 i = 1; i < rings; ++i) {

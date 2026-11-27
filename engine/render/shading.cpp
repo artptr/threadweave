@@ -1,6 +1,7 @@
 #include "render/shading.hpp"
 
 #include "core/assert.hpp"
+#include "math/hash.hpp"
 #include "render/framebuffer.hpp"
 #include "render/ssao.hpp"
 
@@ -54,28 +55,10 @@ TW_FORCEINLINE u32 quantize(Vec3 t, const u8* lut) {
     return pack_rgb(q(t.x), q(t.y), q(t.z));
 }
 
-TW_FORCEINLINE float smoothstep(float e0, float e1, float x) {
-    const float t = clamp01((x - e0) / (e1 - e0));
-    return t * t * (3.0f - 2.0f * t);
-}
-
 // x^64 by repeated squaring: exact, portable and far cheaper than std::pow.
 TW_FORCEINLINE float pow64(float x) {
     x *= x; x *= x; x *= x; x *= x; x *= x; x *= x;
     return x;
-}
-
-// Integer lattice hash for the procedural noise below (portable: integer ops only).
-TW_FORCEINLINE u32 hash3i(i32 x, i32 y, i32 z) {
-    u32 h = u32(x) * 0x8DA6B343u ^ u32(y) * 0xD8163841u ^ u32(z) * 0xCB1AB31Fu;
-    h ^= h >> 13;
-    h *= 0x5BD1E995u;
-    h ^= h >> 15;
-    return h;
-}
-// [0, 1] from the low 24 bits.
-TW_FORCEINLINE float hash_unit(u32 h) {
-    return float(h & 0xFFFFFFu) * (1.0f / 16777215.0f);
 }
 
 // Smooth value noise in [0, 1].
@@ -262,8 +245,27 @@ TW_FORCEINLINE float fract(float x) { return x - std::floor(x); }
 
 float point_visibility(const ShadowFrame& s, const float* depth, Vec3 d, float dist, Vec3 n);
 
-// Diffuse + Blinn specular from the scene's point lights in `mask` (the tile's, see tile_lights),
-// with a smooth windowed inverse-square falloff that reaches exactly zero at the light's radius.
+// Point light `pl` as seen from `pos`, with a smooth windowed inverse-square falloff that reaches
+// exactly zero at the light's radius. False (nothing filled in) when `pos` is outside the radius.
+struct PointSample {
+    Vec3 d, l;      // towards the light, and normalized
+    float d2;       // |d|^2
+    float inv_dist; // 1 / |d|
+    float atten;
+};
+TW_FORCEINLINE bool sample_point_light(const PointLight& pl, Vec3 pos, PointSample& p) {
+    p.d = pl.position - pos;
+    p.d2 = dot(p.d, p.d);
+    const float r2 = pl.radius * pl.radius;
+    if (p.d2 >= r2) return false;
+    p.inv_dist = 1.0f / std::sqrt(p.d2);
+    p.l = p.d * p.inv_dist;
+    const float x = 1.0f - p.d2 / r2;
+    p.atten = x * x / (1.0f + p.d2);
+    return true;
+}
+
+// Diffuse + Blinn specular from the scene's point lights in `mask` (the tile's, see tile_lights).
 // Lights with a cube map are shadowed where they light the surface (n.l > 0).
 TW_FORCEINLINE Vec3 point_lights(const Lighting& L, const ShadowFrame& sf, u32 mask, Vec3 pos, Vec3 n, Vec3 v,
                                  Vec3 albedo, float spec_k) {
@@ -271,22 +273,16 @@ TW_FORCEINLINE Vec3 point_lights(const Lighting& L, const ShadowFrame& sf, u32 m
     for (; mask; mask &= mask - 1) {
         const u32 i = u32(std::countr_zero(mask));
         const PointLight& pl = L.points[i];
-        const Vec3 d = pl.position - pos;
-        const float d2 = dot(d, d);
-        const float r2 = pl.radius * pl.radius;
-        if (d2 >= r2) continue;
-        const float inv_dist = 1.0f / std::sqrt(d2);
-        const Vec3 l = d * inv_dist;
-        const float x = 1.0f - d2 / r2;
-        const float atten = x * x / (1.0f + d2);
-        const float ndl = max0(dot(n, l));
+        PointSample p;
+        if (!sample_point_light(pl, pos, p)) continue;
+        const float ndl = max0(dot(n, p.l));
         float vis = 1.0f;
         if (sf.point_depth[i] && ndl > 0.0f) {
-            vis = point_visibility(sf, sf.point_depth[i], pos - pl.position, d2 * inv_dist, n);
+            vis = point_visibility(sf, sf.point_depth[i], pos - pl.position, p.d2 * p.inv_dist, n);
             if (vis == 0.0f) continue;
         }
-        const float s = pow64(max0(dot(n, normalize(l + v))));
-        sum += (pl.color * albedo * (atten * ndl) + pl.color * (atten * spec_k * s)) * vis;
+        const float s = pow64(max0(dot(n, normalize(p.l + v))));
+        sum += (pl.color * albedo * (p.atten * ndl) + pl.color * (p.atten * spec_k * s)) * vis;
     }
     return sum;
 }
@@ -415,8 +411,15 @@ struct PointConsts {
     Vec3 key_dir, fill_dir;   // normalized
     Vec3 amb_ground, amb_sky; // hemispheric ambient, Lighting::ambient_scale applied
     float inv_w, inv_h;       // 2 / width, 2 / height: pixel -> NDC
+    float fog_at_camera = 1.0f; // height fog: density factor exp(-falloff (camera y - base))
     u32 lit_mask = 0;         // point lights that can light a surface in this tile
     u32 scatter_mask = 0;     // point lights whose halo a view ray in this tile can cross
+    // Per light in scatter_mask: camera -> light, squared scattering reach, and the fade as the
+    // camera enters the halo (see point_scatter).
+    struct Scatter {
+        Vec3 to;
+        float r2, near;
+    } scatter[kMaxPointLights];
 };
 static_assert(kMaxPointLights <= 32, "light masks are 32-bit");
 
@@ -429,6 +432,8 @@ TW_FORCEINLINE PointConsts point_consts(const ShadeFrame& f) {
     pc.amb_sky = L.sky_zenith * L.ambient_scale;
     pc.inv_w = 2.0f / float(f.width);
     pc.inv_h = 2.0f / float(f.height);
+    if (L.fog_height_falloff > 0.0f)
+        pc.fog_at_camera = std::exp(-L.fog_height_falloff * (f.camera_pos.y - L.fog_base_height));
     return pc;
 }
 
@@ -438,6 +443,7 @@ struct Surface {
     float dist;
     Vec3 key;     // key light colour after shadowing
     Vec3 key_dir; // normalized
+    Vec3 h;       // key-light half vector, normalize(key_dir + v)
     Vec3 ambient; // hemispheric ambient after AO
     Vec3 fill;    // fill light after AO
     Vec3 light;   // ambient + key * n.l + fill
@@ -464,9 +470,11 @@ TW_NOINLINE Shaded shade_leaves(const MaterialDesc& m, const PointConsts& pc, co
         // between them, faded out before they would alias in the distance.
         const float blotch = smoothstep(0.3f, 0.75f, value_noise3(pos * 0.23f));
         albedo = lerp(albedo, m.rim_color * (0.8f + 0.4f * var), blotch * m.param[1]);
-        const float clump = value_noise3(pos * 1.7f) * 0.65f + value_noise3(pos * 4.1f) * 0.35f;
         const float detail = m.param[2] * (1.0f - smoothstep(35.0f, 120.0f, dist));
-        albedo = albedo * (1.0f + detail * (0.55f + 0.8f * smoothstep(0.2f, 0.8f, clump) - 1.0f));
+        if (detail != 0.0f) { // faded out: the factor below is exactly 1
+            const float clump = value_noise3(pos * 1.7f) * 0.65f + value_noise3(pos * 4.1f) * 0.35f;
+            albedo = albedo * (1.0f + detail * (0.55f + 0.8f * smoothstep(0.2f, 0.8f, clump) - 1.0f));
+        }
     }
     Vec3 nl = n;
     Vec3 amb = s.ambient;
@@ -555,8 +563,9 @@ TW_NOINLINE Shaded shade_jungle_ground(const MaterialDesc& m, const Surface& s) 
     const float slope_rock = 1.0f - smoothstep(0.28f, 0.5f, n.y + 0.12f * (value_noise3(pos * 0.21f) - 0.5f));
     const float n1 = value_noise3(pos * 0.11f);
     const float fade = 1.0f - smoothstep(30.0f, 110.0f, dist);
-    const float n2 = 0.5f + (value_noise3(pos * 0.9f) - 0.5f) * fade;
-    const float n3 = 0.5f + (value_noise3(pos * 3.1f) - 0.5f) * fade; // tufts
+    // Faded out (fade == 0) both are exactly 0.5: skip the noise.
+    const float n2 = fade > 0.0f ? 0.5f + (value_noise3(pos * 0.9f) - 0.5f) * fade : 0.5f;
+    const float n3 = fade > 0.0f ? 0.5f + (value_noise3(pos * 3.1f) - 0.5f) * fade : 0.5f; // tufts
     const Vec3 grass = lerp(Vec3{0.05f, 0.14f, 0.02f}, Vec3{0.17f, 0.29f, 0.04f}, n2 * 0.6f + n3 * 0.4f);
     const Vec3 soil = lerp(Vec3{0.30f, 0.15f, 0.06f}, Vec3{0.16f, 0.10f, 0.05f}, n3); // laterite, litter
     Vec3 a = lerp(grass, soil, smoothstep(0.52f, 0.75f, n1 + 0.25f * n2));
@@ -668,7 +677,7 @@ TW_NOINLINE Shaded shade_masonry(const MaterialDesc& m, const Surface& s) {
     // The geometric face decides whether the key light reaches it at all (its shadow lookup is
     // skipped for faces turned away), the bumped normal how much.
     const float ndl = dot(n, s.key_dir) > 0.0f ? max0(dot(nb, s.key_dir)) : 0.0f;
-    const float spec_b = pow64(max0(dot(nb, normalize(s.key_dir + s.v))));
+    const float spec_b = pow64(max0(dot(nb, s.h)));
     const float spec_k = m.specular * face * (0.4f + 0.9f * hash_unit(bh2 >> 9)) * (pave ? 1.6f : 1.0f);
     const float cavity = 0.65f + 0.35f * (1.0f - (1.0f - prof) * fade);
     const Vec3 c = albedo * (s.ambient * cavity + s.key * ndl + s.fill) + s.key * (spec_k * spec_b);
@@ -721,27 +730,22 @@ TW_NOINLINE Vec3 shade_polished(const MaterialDesc& m, const ShadeFrame& f, u32 
     const float patches = smoothstep(0.3f, 0.75f, value_noise3(r * 2.6f + Vec3{5.0f, 1.0f, 3.0f}));
     const float floor_k = r.y < 0.0f ? 0.12f : 0.02f;
     const Vec3 env = m.rim_color * (m.rim * s.ao * (floor_k + 1.3f * h2 * h2 * patches)) + s.ambient;
-    auto lobes = [&](Vec3 l) {
-        const float x = max0(dot(n, normalize(l + v)));
+    auto lobes = [&](Vec3 h) { // h: half vector
+        const float x = max0(dot(n, h));
         const float x64 = pow64(x);
         const float x2 = x * x, x4 = x2 * x2, x8 = x4 * x4, x16 = x8 * x8;
         return (x64 * x64) * (x64 * x64) + 0.12f * (x16 * x16); // ^256 mirror image, ^32 glare
     };
-    Vec3 hl = dot(n, s.key_dir) > 0.0f ? s.key * lobes(s.key_dir) : Vec3{};
+    Vec3 hl = dot(n, s.key_dir) > 0.0f ? s.key * lobes(s.h) : Vec3{};
     for (; mask; mask &= mask - 1) {
         const u32 i = u32(std::countr_zero(mask));
         const PointLight& pl = L.points[i];
-        const Vec3 d = pl.position - s.pos;
-        const float d2 = dot(d, d);
-        const float r2 = pl.radius * pl.radius;
-        if (d2 >= r2) continue;
-        const float inv_dist = 1.0f / std::sqrt(d2);
-        const Vec3 l = d * inv_dist;
-        if (!(dot(n, l) > 0.0f)) continue;
-        const float x = 1.0f - d2 / r2;
-        float w = x * x / (1.0f + d2);
-        if (f.shadow.point_depth[i]) w *= point_visibility(f.shadow, f.shadow.point_depth[i], -d, d2 * inv_dist, n);
-        hl += pl.color * (w * lobes(l));
+        PointSample p;
+        if (!sample_point_light(pl, s.pos, p) || !(dot(n, p.l) > 0.0f)) continue;
+        float w = p.atten;
+        if (f.shadow.point_depth[i])
+            w *= point_visibility(f.shadow, f.shadow.point_depth[i], -p.d, p.d2 * p.inv_dist, n);
+        hl += pl.color * (w * lobes(normalize(p.l + v)));
     }
     return fres * (env + hl * m.specular) + m.base * (s.light * 0.04f);
 }
@@ -818,23 +822,18 @@ TW_NOINLINE GlassShaded shade_glass(const MaterialDesc& m, const ShadeFrame& f, 
     for (; mask; mask &= mask - 1) {
         const u32 i = u32(std::countr_zero(mask));
         const PointLight& pl = L.points[i];
-        const Vec3 d = pl.position - pos;
-        const float d2 = dot(d, d);
-        const float r2 = pl.radius * pl.radius;
-        if (d2 >= r2) continue;
-        const float inv_dist = 1.0f / std::sqrt(d2);
-        const Vec3 l = d * inv_dist;
-        const float nl = dot(n, l);
-        const float x = 1.0f - d2 / r2;
-        float atten = x * x / (1.0f + d2);
+        PointSample p;
+        if (!sample_point_light(pl, pos, p)) continue;
+        const float nl = dot(n, p.l);
+        float atten = p.atten;
         if (f.shadow.point_depth[i])
-            atten *=
-                point_visibility(f.shadow, f.shadow.point_depth[i], -d, d2 * inv_dist, nl >= 0.0f ? n : -n);
+            atten *= point_visibility(f.shadow, f.shadow.point_depth[i], -p.d, p.d2 * p.inv_dist,
+                                      nl >= 0.0f ? n : -n);
         if (atten == 0.0f) continue;
         both += pl.color * (atten * std::fabs(nl));
         if (nl > 0.0f) {
             front += pl.color * (atten * nl);
-            const float x64 = pow64(max0(dot(n, normalize(l + v))));
+            const float x64 = pow64(max0(dot(n, normalize(p.l + v))));
             hl += pl.color * (atten * x64 * x64);
         }
     }
@@ -864,29 +863,26 @@ TW_FORCEINLINE float fast_atan2(float y, float x) {
 // the camera to distance `len` (Lighting::point_scatter). Per light, the integral of 1/d^2 along
 // the ray inside the light's scattering sphere in closed form (an arctangent), faded to zero at
 // the sphere's edge, and dropped where the ray's closest point to the light is in its shadow.
-TW_NOINLINE Vec3 point_scatter(const ShadeFrame& f, u32 mask, Vec3 dir, float len) {
+TW_NOINLINE Vec3 point_scatter(const ShadeFrame& f, const PointConsts& pc, Vec3 dir, float len) {
     const Lighting& L = f.lighting;
     Vec3 sum{};
-    for (; mask; mask &= mask - 1) {
+    for (u32 mask = pc.scatter_mask; mask; mask &= mask - 1) {
         const u32 i = u32(std::countr_zero(mask));
         const PointLight& pl = L.points[i];
-        const Vec3 to = pl.position - f.camera_pos;
+        const PointConsts::Scatter& sc = pc.scatter[i];
+        const Vec3 to = sc.to;
         const float tc = dot(to, dir);
         const float h2 = max0(dot(to, to) - tc * tc);
-        const float reach = pl.radius * L.point_scatter_reach;
-        const float r2 = reach * reach;
+        const float r2 = sc.r2;
         if (h2 >= r2) continue;
         const float half = std::sqrt(r2 - h2);
         const float s0 = max0(tc - half), s1 = std::min(len, tc + half);
         if (!(s1 > s0)) continue;
         const float inv_h = 1.0f / std::sqrt(h2 + 0.0025f); // 5 cm core keeps it finite
         const float w = 1.0f - h2 / r2;
-        // Fades out as the camera itself enters the halo: there the integral is large in every
-        // direction and would wash the whole view out like fog.
-        const float near = smoothstep(0.2f, 0.7f, length(to) / reach);
         // atan(b) - atan(a) as one arctangent (b > a).
         const float a = (s0 - tc) * inv_h, b = (s1 - tc) * inv_h;
-        float in = fast_atan2(b - a, 1.0f + a * b) * inv_h * (w * w * near);
+        float in = fast_atan2(b - a, 1.0f + a * b) * inv_h * (w * w * sc.near);
         if (f.shadow.point_depth[i]) {
             const Vec3 d = f.camera_pos + dir * std::clamp(tc, s0, s1) - pl.position;
             const float dl = length(d);
@@ -914,11 +910,11 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
         const Vec3 dir = normalize(f.cam_forward + f.cam_right * (ndc_x * f.tan_half_fovy * f.aspect) +
                                    f.cam_up * (ndc_y * f.tan_half_fovy));
         const Vec3 sky = sky_color(f, dir, key_dir);
-        if (pc.scatter_mask) return sky + point_scatter(f, pc.scatter_mask, dir, 1e4f);
+        if (pc.scatter_mask) return sky + point_scatter(f, pc, dir, 1e4f);
         return sky;
     }
 
-    const TriSetup& t = chunk_setups[id >> kTriIdLocalBits][id & ((1u << kTriIdLocalBits) - 1)];
+    const TriSetup& t = tri_setup(chunk_setups, id);
     TW_ASSERT(t.material < L.materials.size());
     const MaterialDesc& m = L.materials[t.material];
     const float fx = sx - t.ox;
@@ -957,6 +953,7 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     const Vec3 ambient = lerp(pc.amb_ground, pc.amb_sky, n.y * 0.5f + 0.5f) * ao;
     const Vec3 fill = L.fill_color * (n_dot_f * ao);
     const Vec3 light = ambient + key * n_dot_l + fill;
+    const Surface surf{pos, n, v, dist, key, key_dir, h, ambient, fill, light, spec, ao};
 
     Vec3 c;
     Vec3 albedo = m.base; // for point lights
@@ -1011,7 +1008,7 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
         const float k2 = k * k;
         const float fresnel = m.param[0] + (1.0f - m.param[0]) * k2 * k2 * k;
         const Vec3 deep = m.base * (L.sky_zenith + ambient * 0.5f + key * (0.15f * max0(dot(wn, key_dir))));
-        const float glint = pow64(pow64(max0(dot(wn, normalize(key_dir + v)))));
+        const float glint = pow64(pow64(max0(dot(wn, h))));
         c = lerp(deep, refl, fresnel) + key * (m.specular * glint);
         albedo = m.base * 0.5f;
         pl_normal = wn;
@@ -1048,8 +1045,7 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     }
     case ShadingModel::kFoliage: {
         if (m.param[0] > 0.0f || m.param[1] > 0.0f || m.param[2] > 0.0f) {
-            const Shaded r =
-                shade_leaves(m, pc, {pos, n, v, dist, key, key_dir, ambient, fill, light, spec, ao});
+            const Shaded r = shade_leaves(m, pc, surf);
             c = r.c;
             albedo = r.albedo;
             break;
@@ -1061,20 +1057,13 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
         break;
     }
     case ShadingModel::kMossyStone:
-    case ShadingModel::kJungleGround: {
-        const Surface surf{pos, n, v, dist, key, key_dir, ambient, fill, light, spec, ao};
-        const Shaded r =
-            m.model == ShadingModel::kMossyStone ? shade_mossy_stone(m, surf) : shade_jungle_ground(m, surf);
-        c = r.c;
-        albedo = r.albedo;
-        pl_normal = r.normal;
-        spec_k = r.spec_k;
-        break;
-    }
+    case ShadingModel::kJungleGround:
     case ShadingModel::kMasonry:
     case ShadingModel::kWood: {
-        const Surface surf{pos, n, v, dist, key, key_dir, ambient, fill, light, spec, ao};
-        const Shaded r = m.model == ShadingModel::kMasonry ? shade_masonry(m, surf) : shade_wood(m, surf);
+        const Shaded r = m.model == ShadingModel::kMossyStone     ? shade_mossy_stone(m, surf)
+                         : m.model == ShadingModel::kJungleGround ? shade_jungle_ground(m, surf)
+                         : m.model == ShadingModel::kMasonry      ? shade_masonry(m, surf)
+                                                                  : shade_wood(m, surf);
         c = r.c;
         albedo = r.albedo;
         pl_normal = r.normal;
@@ -1083,14 +1072,12 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     }
     case ShadingModel::kPolished:
     case ShadingModel::kFlame: {
-        const Surface surf{pos, n, v, dist, key, key_dir, ambient, fill, light, spec, ao};
         c = m.model == ShadingModel::kPolished ? shade_polished(m, f, pc.lit_mask, surf)
                                                : shade_flame(m, surf, L.time);
         point_lit = false;
         break;
     }
     case ShadingModel::kGlass: {
-        const Surface surf{pos, n, v, dist, key, key_dir, ambient, fill, light, spec, ao};
         const GlassShaded g = shade_glass(m, f, pc.lit_mask, surf);
         c = g.c;
         glass_t = g.transmit;
@@ -1131,7 +1118,7 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
         const float k = L.fog_height_falloff;
         const float kd = k * (pos.y - f.camera_pos.y);
         const float along = std::fabs(kd) > 1e-4f ? (1.0f - std::exp(-kd)) / kd : 1.0f;
-        fog = std::exp(-L.fog_density * dist * std::exp(-k * (f.camera_pos.y - L.fog_base_height)) * along);
+        fog = std::exp(-L.fog_density * dist * pc.fog_at_camera * along);
     } else {
         fog = std::exp(-dist * L.fog_density);
     }
@@ -1177,17 +1164,57 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
         *transmit = tr;
         if (m.model != ShadingModel::kGlass && m.blend == Blend::kAdditive) return c * fog;
         Vec3 front = fog_color * (1.0f - fog);
-        if (pc.scatter_mask) front += point_scatter(f, pc.scatter_mask, -v, dist);
+        if (pc.scatter_mask) front += point_scatter(f, pc, -v, dist);
         return c * fog + (one - tr) * front;
     } else {
         c = lerp(fog_color, c, fog);
-        if (pc.scatter_mask) c += point_scatter(f, pc.scatter_mask, -v, dist);
+        if (pc.scatter_mask) c += point_scatter(f, pc, -v, dist);
         return c;
     }
 }
 } // namespace
 
 namespace {
+
+// A pixel's samples grouped by the triangle (or sky) they see, groups in order of first sample.
+template <u32 kSamples>
+struct SampleGroups {
+    u32 id[kSamples], mask[kSamples], group_of[kSamples];
+    u32 count = 0;
+};
+template <u32 kSamples>
+TW_FORCEINLINE SampleGroups<kSamples> group_samples(const u32 (&ids)[kMaxSamples]) {
+    SampleGroups<kSamples> g;
+    for (u32 s = 0; s < kSamples; ++s) {
+        u32 k = 0;
+        while (k < g.count && g.id[k] != ids[s]) ++k;
+        if (k == g.count) {
+            g.id[k] = ids[s];
+            g.mask[k] = 0;
+            ++g.count;
+        }
+        g.mask[k] |= 1u << s;
+        g.group_of[s] = k;
+    }
+    return g;
+}
+
+// Screen position of the centroid of the samples in `mask` of pixel (px, py). It lies inside any
+// triangle that covers all of them.
+template <u32 kSamples>
+TW_FORCEINLINE void sample_centroid(u32 mask, i32 px, i32 py, float& sx, float& sy) {
+    const i32(*offs)[2] = sample_offsets(kSamples);
+    i32 ox = 0, oy = 0, n = 0;
+    for (u32 s = 0; s < kSamples; ++s)
+        if (mask >> s & 1u) {
+            ox += offs[s][0];
+            oy += offs[s][1];
+            ++n;
+        }
+    const float inv = 1.0f / float(n * kSubpixel);
+    sx = float(px) + (0.5f + float(ox) * inv);
+    sy = float(py) + (0.5f + float(oy) * inv);
+}
 
 // Pixel whose kMaxSamples samples see more than one triangle (or triangle and sky). Groups the
 // samples by triangle, shades each group once at the centroid of its samples (inside its
@@ -1199,30 +1226,14 @@ namespace {
 TW_NOINLINE u32 resolve_edge_pixel(const ShadeFrame& f, const TriSetup* const* chunk_setups,
                                    const PointConsts& pc, const u32 (&ids)[kMaxSamples], i32 px, i32 py,
                                    const u8* lut, u32& shaded) {
-    u32 gid[kMaxSamples], gn[kMaxSamples];
-    i32 gox[kMaxSamples], goy[kMaxSamples];
-    u32 groups = 0;
-    for (u32 s = 0; s < kMaxSamples; ++s) {
-        u32 g = 0;
-        while (g < groups && gid[g] != ids[s]) ++g;
-        if (g == groups) {
-            gid[g] = ids[s];
-            gn[g] = 0;
-            gox[g] = goy[g] = 0;
-            ++groups;
-        }
-        ++gn[g];
-        gox[g] += kSampleOffsets4[s][0];
-        goy[g] += kSampleOffsets4[s][1];
-    }
+    const SampleGroups<kMaxSamples> g = group_samples<kMaxSamples>(ids);
     const float exposure = f.lighting.exposure;
     Vec3 acc{};
-    for (u32 g = 0; g < groups; ++g) {
-        const float inv = 1.0f / float(gn[g] * u32(kSubpixel));
-        const Vec3 c =
-            shade_point<false>(f, chunk_setups, pc, gid[g], float(px) + (0.5f + float(gox[g]) * inv),
-                               float(py) + (0.5f + float(goy[g]) * inv), px, py);
-        acc += tonemap3(c, exposure) * float(gn[g]);
+    for (u32 k = 0; k < g.count; ++k) {
+        float sx, sy;
+        sample_centroid<kMaxSamples>(g.mask[k], px, py, sx, sy);
+        const Vec3 c = shade_point<false>(f, chunk_setups, pc, g.id[k], sx, sy, px, py);
+        acc += tonemap3(c, exposure) * float(std::popcount(g.mask[k]));
         ++shaded;
     }
     return quantize(acc * (1.0f / float(kMaxSamples)), lut);
@@ -1238,39 +1249,13 @@ TW_NOINLINE u32 resolve_transparent_pixel(const ShadeFrame& f, const TriSetup* c
                                           const PointConsts& pc, const u32 (&ids)[kMaxSamples],
                                           const FragmentTile& ft, usize li, i32 px, i32 py, const u8* lut,
                                           u32& shaded) {
-    const i32(*offs)[2] = kSamples == 1 ? kSampleOffsets1 : kSampleOffsets4;
-    auto centroid = [&](u32 mask, float& sx, float& sy) {
-        i32 ox = 0, oy = 0, n = 0;
-        for (u32 s = 0; s < kSamples; ++s)
-            if (mask >> s & 1u) {
-                ox += offs[s][0];
-                oy += offs[s][1];
-                ++n;
-            }
-        const float inv = 1.0f / float(n * kSubpixel);
-        sx = float(px) + (0.5f + float(ox) * inv);
-        sy = float(py) + (0.5f + float(oy) * inv);
-    };
-
     // Opaque surfaces, grouped by triangle as in resolve_edge_pixel.
-    u32 gid[kSamples], gmask[kSamples], group_of[kSamples];
-    u32 groups = 0;
-    for (u32 s = 0; s < kSamples; ++s) {
-        u32 g = 0;
-        while (g < groups && gid[g] != ids[s]) ++g;
-        if (g == groups) {
-            gid[g] = ids[s];
-            gmask[g] = 0;
-            ++groups;
-        }
-        gmask[g] |= 1u << s;
-        group_of[s] = g;
-    }
+    const SampleGroups<kSamples> g = group_samples<kSamples>(ids);
     Vec3 opaque[kSamples];
-    for (u32 g = 0; g < groups; ++g) {
+    for (u32 k = 0; k < g.count; ++k) {
         float sx, sy;
-        centroid(gmask[g], sx, sy);
-        opaque[g] = shade_point<false>(f, chunk_setups, pc, gid[g], sx, sy, px, py);
+        sample_centroid<kSamples>(g.mask[k], px, py, sx, sy);
+        opaque[k] = shade_point<false>(f, chunk_setups, pc, g.id[k], sx, sy, px, py);
         ++shaded;
     }
 
@@ -1281,7 +1266,7 @@ TW_NOINLINE u32 resolve_transparent_pixel(const ShadeFrame& f, const TriSetup* c
     for (u32 l = 0; l < count; ++l) {
         fmask[l] = ft.mask[l * kTilePixels + li];
         float sx, sy;
-        centroid(fmask[l], sx, sy);
+        sample_centroid<kSamples>(fmask[l], px, py, sx, sy);
         emit[l] =
             shade_point<true>(f, chunk_setups, pc, ft.id[l * kTilePixels + li], sx, sy, px, py, &trans[l]);
         ++shaded;
@@ -1294,13 +1279,13 @@ TW_NOINLINE u32 resolve_transparent_pixel(const ShadeFrame& f, const TriSetup* c
     for (u32 s = 0; s < kSamples; ++s) {
         u32 through = 0; // fragments in front of this sample
         for (u32 l = 0; l < count; ++l) through |= (fmask[l] >> s & 1u) << l;
-        key[s] = group_of[s] | through << 8;
+        key[s] = g.group_of[s] | through << 8;
         u32 prev = 0;
         while (prev < s && key[prev] != key[s]) ++prev;
         if (prev < s) {
             mapped[s] = mapped[prev];
         } else {
-            Vec3 c = opaque[group_of[s]];
+            Vec3 c = opaque[g.group_of[s]];
             for (u32 l = count; l-- > 0;)
                 if (through >> l & 1u) c = emit[l] + trans[l] * c;
             mapped[s] = tonemap3(c, exposure);
@@ -1375,7 +1360,13 @@ void tile_lights(const ShadeFrame& f, const float* const* tile_depth, u32 sample
             pc.lit_mask |= 1u << i;
         if (L.point_scatter > 0.0f) {
             const float rs = pl.radius * L.point_scatter_reach * 1.01f + 0.05f;
-            if (zc + rs >= 0.0f && zc - rs <= z_max * 1.02f && in_frustum(rs)) pc.scatter_mask |= 1u << i;
+            if (zc + rs >= 0.0f && zc - rs <= z_max * 1.02f && in_frustum(rs)) {
+                pc.scatter_mask |= 1u << i;
+                const float reach = pl.radius * L.point_scatter_reach;
+                // Fades out as the camera itself enters the halo: there the integral is large in
+                // every direction and would wash the whole view out like fog.
+                pc.scatter[i] = {c, reach * reach, smoothstep(0.2f, 0.7f, length(c) / reach)};
+            }
         }
     }
 }

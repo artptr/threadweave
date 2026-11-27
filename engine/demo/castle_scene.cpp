@@ -14,13 +14,11 @@ namespace {
 using demo::add_box;
 using demo::add_limb;
 using demo::add_quad;
+using demo::add_tri;
 using demo::align_y;
 using demo::append_scaled;
 using demo::fbm;
 using demo::Rng;
-using demo::smoothstep;
-
-constexpr float kTwoPi = 2.0f * kPi;
 
 // Great hall: interior x in [-15, 15], z in [-13, -3]; walls to y = 10, gables to the ridge.
 constexpr float kHallX = 15.0f;
@@ -44,29 +42,6 @@ constexpr Vec3 kMoonDir{-0.30f, 0.47f, 0.83f};
 
 void box(Mesh& m, Vec3 lo, Vec3 hi) {
     add_box(m, (lo + hi) * 0.5f, (hi - lo) * 0.5f);
-}
-
-// Flat triangle facing along `out`.
-void add_tri(Mesh& m, Vec3 a, Vec3 b, Vec3 c, Vec3 out) {
-    Vec3 n = normalize(cross(b - a, c - a));
-    if (dot(n, out) < 0.0f) {
-        std::swap(b, c);
-        n = -n;
-    }
-    const u32 i = m.vertex_count();
-    m.resize_vertices(i + 3);
-    const Vec3 p[3] = {a, b, c};
-    for (u32 k = 0; k < 3; ++k) {
-        m.px[i + k] = p[k].x;
-        m.py[i + k] = p[k].y;
-        m.pz[i + k] = p[k].z;
-        m.nx[i + k] = n.x;
-        m.ny[i + k] = n.y;
-        m.nz[i + k] = n.z;
-    }
-    const usize f = m.indices.size();
-    m.indices.resize(f + 3);
-    for (u32 k = 0; k < 3; ++k) m.indices[f + k] = i + k;
 }
 
 // Closed triangular prism along x from x0 to x1; a, b, c give the (y, z) cross-section (x ignored).
@@ -234,10 +209,7 @@ float terrain_height(float x, float z) {
 }
 
 float terrain_normal_y(float x, float z) {
-    const float e = 0.5f;
-    const float dx = (terrain_height(x + e, z) - terrain_height(x - e, z)) / (2.0f * e);
-    const float dz = (terrain_height(x, z + e) - terrain_height(x, z - e)) / (2.0f * e);
-    return 1.0f / std::sqrt(dx * dx + 1.0f + dz * dz);
+    return demo::height_normal_y(terrain_height, x, z, 0.5f);
 }
 
 void build_forest(Mesh& foliage, Mesh& bark) {
@@ -369,14 +341,7 @@ void add_banner(Mesh& cloth, Mesh& trim, Mesh& pole, Vec3 c, Vec3 out, float w, 
             for (int i = 0; i <= kCols; ++i) {
                 const float u = u0 + (u1 - u0) * float(i) / kCols;
                 const float v = float(j) / kRows * (cut ? tail(u) : 1.0f);
-                const Vec3 p = point(u, v, lift), n = normal(u, v);
-                const u32 k = base + u32(j * (kCols + 1) + i);
-                m.px[k] = p.x;
-                m.py[k] = p.y;
-                m.pz[k] = p.z;
-                m.nx[k] = n.x;
-                m.ny[k] = n.y;
-                m.nz[k] = n.z;
+                m.set_vertex(base + u32(j * (kCols + 1) + i), point(u, v, lift), normal(u, v));
             }
         for (int j = 0; j < kRows; ++j)
             for (int i = 0; i < kCols; ++i) {
@@ -477,14 +442,7 @@ Mesh make_flame(float r, float h, u32 rings, u32 segs) {
     auto radius = [&](float v) { return r * 1.9f * std::sqrt(v) * std::pow(1.0f - v, 1.3f); };
     const u32 nv = 2 + (rings - 1) * segs;
     m.resize_vertices(nv);
-    auto put = [&](u32 i, Vec3 p, Vec3 n) {
-        m.px[i] = p.x;
-        m.py[i] = p.y;
-        m.pz[i] = p.z;
-        m.nx[i] = n.x;
-        m.ny[i] = n.y;
-        m.nz[i] = n.z;
-    };
+    auto put = [&](u32 i, Vec3 p, Vec3 n) { m.set_vertex(i, p, n); };
     put(0, {0, 0, 0}, {0, -1, 0});
     for (u32 i = 1; i < rings; ++i) {
         const float v = float(i) / float(rings);
@@ -1014,16 +972,6 @@ CastleScene::CastleScene() {
         for (float& tk : cam_time_) tk *= to_loop;
     }
 
-    // A one-triangle stand-in that casts nothing (degenerate), for meshes that should not shadow.
-    no_shadow_.resize_vertices(3);
-    no_shadow_.indices.resize(3);
-    for (u32 i = 0; i < 3; ++i) {
-        no_shadow_.px[i] = no_shadow_.py[i] = no_shadow_.pz[i] = 0.0f;
-        no_shadow_.nx[i] = no_shadow_.nz[i] = 0.0f;
-        no_shadow_.ny[i] = 1.0f;
-        no_shadow_.indices[i] = i;
-    }
-
     // --- Materials ----------------------------------------------------------------------------
     using SM = ShadingModel;
     materials_[kMatWall] = {SM::kMasonry, {0.44f, 0.41f, 0.36f},     0.16f, {0.40f, 0.38f, 0.34f},
@@ -1080,18 +1028,17 @@ CastleScene::CastleScene() {
     for (u32 i = 0; i < kInstFlame0; ++i) instances_[i] = {&static_[i], Mat4::identity(), static_mat[i]};
     instances_[kInstTerrain].shadow_mesh = &terrain_shadow_;
     for (const u32 i : {u32(kInstTorchWood), u32(kInstTorchIron), u32(kInstCandles), u32(kInstEmber)})
-        instances_[i].shadow_mesh = &no_shadow_;
+        instances_[i].casts_shadow = false;
+    // Flames are additive (transparent): they cast no shadows.
     for (u32 i = 0; i < kTorches; ++i)
-        instances_[kInstFlame0 + i] = {&torch_flame_, Mat4::identity(), kMatFlame, &no_shadow_};
+        instances_[kInstFlame0 + i] = {&torch_flame_, Mat4::identity(), kMatFlame};
     for (u32 i = 0; i < kFireFlames; ++i)
-        instances_[kInstFire0 + i] = {i < 5 ? &fire_flame_ : &brazier_flame_, Mat4::identity(), kMatFlame,
-                                      &no_shadow_};
+        instances_[kInstFire0 + i] = {i < 5 ? &fire_flame_ : &brazier_flame_, Mat4::identity(), kMatFlame};
     const u32 part_mat[kParts] = {kMatTabard, kMatMail,    kMatSteel,   kMatSkin, kMatLeather,
                                   kMatWoodY,  kMatLeather, kMatLeather, kMatFlame};
     for (u32 g = 0; g < kGuards; ++g)
         for (u32 p = 0; p < kParts; ++p)
-            instances_[kInstGuard0 + g * kParts + p] = {&guard_[p], Mat4::identity(), part_mat[p],
-                                                        p == kPartFlame ? &no_shadow_ : nullptr};
+            instances_[kInstGuard0 + g * kParts + p] = {&guard_[p], Mat4::identity(), part_mat[p]};
 
     // --- Lighting: moonlit night, torches -------------------------------------------------------
     lighting_.key_dir = kMoonDir;

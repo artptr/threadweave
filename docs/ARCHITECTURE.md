@@ -33,7 +33,8 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
    `shadow_raster`), when `Lighting::shadow` enables sun cascades or some `PointLight` has
    `casts_shadows`. All shadow maps of the frame (sun cascades, then six cube faces per shadowed
    point light) share one tile index space, so one setup pass and one raster pass cover them all.
-   Instances with a `shadow_mesh` cast through that lower-detail proxy instead of their mesh.
+   Instances with a `shadow_mesh` cast through that lower-detail proxy instead of their mesh;
+   instances with `casts_shadow = false` cast nothing (torch sticks around their own flames).
    Cascaded shadow maps for the key light:
    - each cascade is an orthographic map fitted to the bounding sphere of one view-frustum slice
      (`ShadowSettings::splits`). The radius depends only on the projection, so the map scale never

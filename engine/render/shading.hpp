@@ -280,6 +280,10 @@ struct ShadeFrame {
 inline constexpr u32 kTriIdLocalBits = 22;
 inline constexpr u32 kTriIdMaxChunks = 1u << (32 - kTriIdLocalBits);
 inline constexpr u32 make_tri_id(u32 chunk, u32 local) { return (chunk << kTriIdLocalBits) | local; }
+// The setup a triangle id refers to; chunk_setups[chunk] points at that chunk's TriSetup array.
+inline const TriSetup& tri_setup(const TriSetup* const* chunk_setups, u32 id) {
+    return chunk_setups[id >> kTriIdLocalBits][id & ((1u << kTriIdLocalBits) - 1)];
+}
 
 // Resolves the visibility buffer of one tile into final sRGB colour.
 // `chunk_setups[chunk]` points at that chunk's TriSetup array. `tile_visibility[s]` and

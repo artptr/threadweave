@@ -125,7 +125,7 @@ private:
 
     // Static geometry, one merged mesh per material.
     std::array<Mesh, kInstFlame0> static_;
-    Mesh terrain_shadow_, foliage_shadow_, no_shadow_;
+    Mesh terrain_shadow_, foliage_shadow_;
     Mesh torch_flame_, fire_flame_, brazier_flame_;
     std::array<Mesh, kParts> guard_;
     std::array<Vec3, kTorches> torch_pos_{}; // flame base of each wall torch

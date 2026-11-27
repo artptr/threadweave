@@ -33,7 +33,12 @@ constexpr Vec3 lerp(Vec3 a, Vec3 b, float t) { return a + (b - a) * t; }
 
 constexpr float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
 constexpr float max0(float v) { return v > 0.0f ? v : 0.0f; }
+constexpr float smoothstep(float e0, float e1, float x) {
+    const float t = clamp01((x - e0) / (e1 - e0));
+    return t * t * (3.0f - 2.0f * t);
+}
 
 inline constexpr float kPi = 3.14159265358979323846f;
+inline constexpr float kTwoPi = 2.0f * kPi;
 
 } // namespace tw

@@ -44,11 +44,6 @@ const AoKernel& ao_kernel() {
     return kernel;
 }
 
-TW_FORCEINLINE float smoothstep(float e0, float e1, float x) {
-    const float t = clamp01((x - e0) / (e1 - e0));
-    return t * t * (3.0f - 2.0f * t);
-}
-
 } // namespace
 
 void ssao_tile(const AoFrame& f, const TriSetup* const* chunk_setups, u32 tile) {
@@ -93,7 +88,7 @@ void ssao_tile(const AoFrame& f, const TriSetup* const* chunk_setups, u32 tile) 
 
             // Interpolated normal from the triangle's attribute planes (direction only, so the 1/w
             // factor cancels), into view space.
-            const TriSetup& tri = chunk_setups[id >> kTriIdLocalBits][id & ((1u << kTriIdLocalBits) - 1)];
+            const TriSetup& tri = tri_setup(chunk_setups, id);
             const float fx = float(x) + 0.5f, fy = float(y) + 0.5f;
             const float ox = fx - tri.ox, oy = fy - tri.oy;
             auto plane = [&](const float p[3]) { return p[0] + p[1] * ox + p[2] * oy; };

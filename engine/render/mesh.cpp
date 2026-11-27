@@ -105,8 +105,7 @@ struct Builder {
     u32 add(Vec3 p, Vec3 n) {
         const u32 i = m.vertex_count();
         m.resize_vertices(i + 1);
-        m.px[i] = p.x; m.py[i] = p.y; m.pz[i] = p.z;
-        m.nx[i] = n.x; m.ny[i] = n.y; m.nz[i] = n.z;
+        m.set_vertex(i, p, n);
         return i;
     }
     void tri(u32 a, u32 b, u32 c) {
@@ -220,14 +219,14 @@ Mesh make_bipyramid(u32 sides, float radius, float top, float bottom) {
     return m;
 }
 
-void append_mesh(Mesh& dst, const Mesh& src, const Mat4& xform) {
+void append_mesh(Mesh& dst, const Mesh& src, const Mat4& xform, Vec3 s) {
     const u32 base = dst.vertex_count();
     dst.resize_vertices(base + src.vertex_count());
     for (u32 i = 0; i < src.vertex_count(); ++i) {
-        const Vec3 p = transform_point(xform, {src.px[i], src.py[i], src.pz[i]});
-        const Vec3 n = normalize(transform_dir(xform, {src.nx[i], src.ny[i], src.nz[i]}));
-        dst.px[base + i] = p.x; dst.py[base + i] = p.y; dst.pz[base + i] = p.z;
-        dst.nx[base + i] = n.x; dst.ny[base + i] = n.y; dst.nz[base + i] = n.z;
+        // Scaling by 1 (the default) is exact: the plain rigid transform.
+        const Vec3 p = transform_point(xform, {src.px[i] * s.x, src.py[i] * s.y, src.pz[i] * s.z});
+        const Vec3 n = normalize(transform_dir(xform, {src.nx[i] / s.x, src.ny[i] / s.y, src.nz[i] / s.z}));
+        dst.set_vertex(base + i, p, n);
     }
     const usize first = dst.indices.size();
     dst.indices.resize(first + src.indices.size());

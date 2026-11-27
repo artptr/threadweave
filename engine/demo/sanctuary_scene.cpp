@@ -18,7 +18,6 @@ constexpr float kWorldHalf = 110.0f;
 
 using demo::fbm;
 using demo::Rng;
-using demo::smoothstep;
 
 // Island with a flat plateau for the plaza, meadow hills, a sea ring and a jagged mountain ring.
 float terrain_height(float x, float z) {
@@ -35,10 +34,7 @@ float terrain_height(float x, float z) {
 }
 
 float terrain_normal_y(float x, float z) {
-    const float e = 0.3f;
-    const float dx = (terrain_height(x + e, z) - terrain_height(x - e, z)) / (2.0f * e);
-    const float dz = (terrain_height(x, z + e) - terrain_height(x, z - e)) / (2.0f * e);
-    return 1.0f / std::sqrt(dx * dx + 1.0f + dz * dz);
+    return demo::height_normal_y(terrain_height, x, z, 0.3f);
 }
 
 void build_forest(Mesh& foliage, Mesh& bark) {

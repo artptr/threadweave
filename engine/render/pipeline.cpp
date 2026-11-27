@@ -64,6 +64,22 @@ TW_FORCEINLINE float max3(float a, float b, float c) {
     return std::max(a, std::max(b, c));
 }
 
+// Appends setup index `local` to the bins of the tiles (of a map `tiles_x` tiles wide) that the
+// triangle's bounding box touches and its edges may cover.
+TW_FORCEINLINE void bin_setup(const DepthSetup& ts, u32 local, std::vector<u32>* bins, u32 tiles_x,
+                              i32 sample_margin) {
+    const i32 tx0 = ts.min_x / i32(kTileSize), tx1 = ts.max_x / i32(kTileSize);
+    const i32 ty0 = ts.min_y / i32(kTileSize), ty1 = ts.max_y / i32(kTileSize);
+    const bool single = tx0 == tx1 && ty0 == ty1;
+    for (i32 ty = ty0; ty <= ty1; ++ty)
+        for (i32 tx = tx0; tx <= tx1; ++tx) {
+            if (!single && !triangle_may_cover(ts, tx * i32(kTileSize), ty * i32(kTileSize), i32(kTileSize),
+                                               sample_margin))
+                continue;
+            bins[usize(ty) * tiles_x + usize(tx)].push_back(local);
+        }
+}
+
 } // namespace
 
 void Pipeline::render(std::span<const MeshInstance> instances, const Camera& camera, const Lighting& lighting,
@@ -83,12 +99,11 @@ void Pipeline::render(std::span<const MeshInstance> instances, const Camera& cam
     if (ss.cascades > 0) fit_shadow_cascades(ss, lighting.key_dir, camera, aspect);
     layout_shadow_maps(ss, lighting);
     const bool shadows = shadow_tiles_ > 0;
-    casts_point_shadows_ = point_slots_ > 0;
 
     const std::span<const MaterialDesc> materials =
         lighting.materials.empty() ? default_materials() : lighting.materials;
     Stopwatch sw;
-    transform(instances, materials, view_proj, shadow_.cascades > 0);
+    transform(instances, materials, view_proj);
     stats_.transform_ms = sw.elapsed_ms();
 
     if (shadows) {
@@ -99,14 +114,13 @@ void Pipeline::render(std::span<const MeshInstance> instances, const Camera& cam
     }
 
     sw.reset();
-    setup_and_bin(instances, Viewport::make(fb.width(), fb.height(), fb.samples()), fb.tiles_x(),
-                  fb.tile_count());
+    setup_and_bin(Viewport::make(fb.width(), fb.height(), fb.samples()), fb.tiles_x(), fb.tile_count());
     stats_.setup_ms = sw.elapsed_ms();
 
     ShadeFrame shade;
     shade.lighting = lighting;
+    shade.lighting.materials = materials;
     shade.shadow = shadow_;
-    if (shade.lighting.materials.empty()) shade.lighting.materials = default_materials();
     shade.camera_pos = camera.position;
     shade.cam_forward = normalize(camera.target - camera.position);
     shade.cam_right = normalize(cross(shade.cam_forward, camera.up));
@@ -118,35 +132,38 @@ void Pipeline::render(std::span<const MeshInstance> instances, const Camera& cam
     shade.height = fb.height();
 
     sw.reset();
-    raster_and_shade(fb, shade, camera);
+    raster_and_shade(fb, shade);
     stats_.raster_ms = sw.elapsed_ms();
     stats_.total_ms = total.elapsed_ms();
 }
 
 void Pipeline::transform(std::span<const MeshInstance> instances, std::span<const MaterialDesc> materials,
-                         const Mat4& view_proj, bool light_space) {
+                         const Mat4& view_proj) {
+    const bool light_space = shadow_.cascades > 0;
     ranges_.clear();
     any_transparent_ = false;
     u32 vertices = 0, triangles = 0;
     auto add_range = [&](const Mesh* mesh, u32 instance, bool casts, bool transparent, bool cull) {
-        ranges_.push_back({vertices, triangles, triangles + mesh->triangle_count(), mesh, instance, casts,
-                           transparent, cull});
+        ranges_.push_back({vertices, triangles, triangles + mesh->triangle_count(), mesh, instance,
+                           instances[instance].material, casts, transparent, cull});
         vertices += mesh->vertex_count();
         triangles += mesh->triangle_count();
     };
     for (u32 i = 0; i < instances.size(); ++i) {
-        TW_CHECK(instances[i].mesh != nullptr);
-        TW_CHECK(instances[i].material < materials.size());
-        const MaterialDesc& m = materials[instances[i].material];
+        const MeshInstance& inst = instances[i];
+        TW_CHECK(inst.mesh != nullptr);
+        TW_CHECK(inst.material < materials.size());
+        const MaterialDesc& m = materials[inst.material];
         const bool transparent = is_transparent(m);
         any_transparent_ |= transparent;
-        add_range(instances[i].mesh, i, instances[i].shadow_mesh == nullptr && !transparent, transparent,
+        add_range(inst.mesh, i, inst.casts_shadow && !inst.shadow_mesh && !transparent, transparent,
                   !m.two_sided);
     }
     stats_.triangles_in = triangles; // the main view draws only these; proxies follow
-    if (light_space || casts_point_shadows_)
+    if (shadow_tiles_ > 0)
         for (u32 i = 0; i < instances.size(); ++i)
-            if (instances[i].shadow_mesh) add_range(instances[i].shadow_mesh, i, true, false, true);
+            if (instances[i].shadow_mesh && instances[i].casts_shadow)
+                add_range(instances[i].shadow_mesh, i, true, false, true);
     shadow_triangles_in_ = triangles;
 
     for (AlignedArray<float>* s : {&cx_, &cy_, &cz_, &cw_, &wx_, &wy_, &wz_, &nx_, &ny_, &nz_})
@@ -169,15 +186,19 @@ void Pipeline::transform(std::span<const MeshInstance> instances, std::span<cons
     }
 }
 
-void Pipeline::setup_and_bin(std::span<const MeshInstance> instances, const Viewport& vp, u32 tiles_x,
-                             u32 tiles) {
+// Triangles per setup chunk: enough chunks to load-balance (several per thread), few enough that
+// per-tile bin walking stays cheap.
+u32 Pipeline::triangle_grain(u32 triangles) const {
+    const u32 jobs = jobs_.thread_count() * 8;
+    return std::max(kMinTriangleGrain, (triangles + jobs - 1) / jobs);
+}
+
+void Pipeline::setup_and_bin(const Viewport& vp, u32 tiles_x, u32 tiles) {
     const u32 triangles = stats_.triangles_in;
-    // Enough chunks to load-balance (several per thread), few enough that per-tile bin walking
-    // stays cheap, and within the visibility-id encoding limit.
-    u32 grain = std::max(kMinTriangleGrain, (triangles + jobs_.thread_count() * 8 - 1) / (jobs_.thread_count() * 8));
-    grain = std::max(grain, (triangles + kTriIdMaxChunks - 1) / kTriIdMaxChunks);
+    // Chunks also stay within the visibility-id encoding limit.
+    const u32 grain =
+        std::max(triangle_grain(triangles), (triangles + kTriIdMaxChunks - 1) / kTriIdMaxChunks);
     TW_CHECK(u64(grain) * kMaxClippedTriangles < (1u << kTriIdLocalBits));
-    chunk_grain_ = grain;
     chunks_ = JobSystem::chunk_count(triangles, grain);
     stats_.setup_chunks = chunks_;
 
@@ -203,9 +224,8 @@ void Pipeline::setup_and_bin(std::span<const MeshInstance> instances, const View
         TriSetup clipped[kMaxClippedTriangles];
         for (u32 tri = begin; tri < end; ++tri) {
             while (ranges_[inst].end_triangle <= tri) ++inst;
-            const MeshInstance& mi = instances[inst];
             const InstanceRange& range = ranges_[inst];
-            const u32* idx = mi.mesh->indices.data() + usize(tri - range.first_triangle) * 3;
+            const u32* idx = range.mesh->indices.data() + usize(tri - range.first_triangle) * 3;
             const u32 base = range.first_vertex;
             std::vector<u32>* target = range.transparent ? tbins : bins;
 
@@ -215,21 +235,11 @@ void Pipeline::setup_and_bin(std::span<const MeshInstance> instances, const View
                 v[k] = {cx_[i], cy_[i], cz_[i], cw_[i], {nx_[i], ny_[i], nz_[i], wx_[i], wy_[i], wz_[i]}};
             }
 
-            const int n = clip_and_setup(v, vp, range.cull, mi.material, clipped);
+            const int n = clip_and_setup(v, vp, range.cull, range.material, clipped);
             for (int s = 0; s < n; ++s) {
-                const TriSetup& ts = clipped[s];
                 const u32 local = static_cast<u32>(setups.size());
-                setups.push_back(ts);
-                const i32 tx0 = ts.min_x / i32(kTileSize), tx1 = ts.max_x / i32(kTileSize);
-                const i32 ty0 = ts.min_y / i32(kTileSize), ty1 = ts.max_y / i32(kTileSize);
-                const bool single = tx0 == tx1 && ty0 == ty1;
-                for (i32 ty = ty0; ty <= ty1; ++ty)
-                    for (i32 tx = tx0; tx <= tx1; ++tx) {
-                        if (!single && !triangle_may_cover(ts, tx * i32(kTileSize), ty * i32(kTileSize),
-                                                           i32(kTileSize), vp.sample_margin))
-                            continue;
-                        target[usize(ty) * tiles_x + usize(tx)].push_back(local);
-                    }
+                setups.push_back(clipped[s]);
+                bin_setup(clipped[s], local, target, tiles_x, vp.sample_margin);
             }
         }
         chunk_ptrs_[chunk] = setups.data();
@@ -300,8 +310,8 @@ void Pipeline::fit_shadow_cascades(const ShadowSettings& ss, Vec3 key_dir, const
         c.inv_half_extent = 1.0f / r;
         const float cd = dot(centre, sf.fwd);
         c.d_far = cd + r;
-        shadow_d_near_[i] = cd - r - ss.caster_reach;
-        c.inv_range = 1.0f / (c.d_far - shadow_d_near_[i]);
+        const float d_near = cd - r - ss.caster_reach;
+        c.inv_range = 1.0f / (c.d_far - d_near);
         c.offset = ss.normal_offset * texel;
         c.bias = ss.depth_bias * texel * c.inv_range;
         near = far;
@@ -369,8 +379,7 @@ void Pipeline::shadow_setup_and_bin(const Lighting& lighting) {
     const u32 cascades = shadow_.cascades;
     const u32 points = point_slots_;
 
-    const u32 grain =
-        std::max(kMinTriangleGrain, (triangles + jobs_.thread_count() * 8 - 1) / (jobs_.thread_count() * 8));
+    const u32 grain = triangle_grain(triangles);
     shadow_chunks_ = JobSystem::chunk_count(triangles, grain);
     if (shadow_setups_.size() < shadow_chunks_) shadow_setups_.resize(shadow_chunks_);
     if (shadow_bins_.size() < usize(shadow_chunks_) * tiles)
@@ -416,17 +425,7 @@ void Pipeline::shadow_setup_and_bin(const Lighting& lighting) {
             const ShadowMapInfo& info = shadow_maps_[map];
             const u32 local = static_cast<u32>(setups.size());
             setups.push_back(ts);
-            std::vector<u32>* mbins = bins + info.first_tile;
-            const i32 tx0 = ts.min_x / i32(kTileSize), tx1 = ts.max_x / i32(kTileSize);
-            const i32 ty0 = ts.min_y / i32(kTileSize), ty1 = ts.max_y / i32(kTileSize);
-            const bool single = tx0 == tx1 && ty0 == ty1;
-            for (i32 ty = ty0; ty <= ty1; ++ty)
-                for (i32 tx = tx0; tx <= tx1; ++tx) {
-                    if (!single &&
-                        !triangle_may_cover(ts, tx * i32(kTileSize), ty * i32(kTileSize), i32(kTileSize)))
-                        continue;
-                    mbins[usize(ty) * info.tiles_x + usize(tx)].push_back(local);
-                }
+            bin_setup(ts, local, bins + info.first_tile, info.tiles_x, 0);
         };
 
         usize inst = 0;
@@ -564,7 +563,7 @@ void Pipeline::shadow_raster() {
     });
 }
 
-void Pipeline::raster_and_shade(Framebuffer& fb, ShadeFrame& shade, const Camera& camera) {
+void Pipeline::raster_and_shade(Framebuffer& fb, ShadeFrame& shade) {
     const u32 tiles_x = fb.tiles_x();
     const u32 tiles = fb.tile_count();
     const u32 stride = fb.stride();
@@ -651,7 +650,7 @@ void Pipeline::raster_and_shade(Framebuffer& fb, ShadeFrame& shade, const Camera
         ao.cam_right = shade.cam_right;
         ao.cam_up = shade.cam_up;
         ao.cam_forward = shade.cam_forward;
-        ao.near_z = camera.near_z;
+        ao.near_z = shade.near_z;
         ao.tan_half_fovy = shade.tan_half_fovy;
         ao.aspect = shade.aspect;
         ao.width = fb.width();

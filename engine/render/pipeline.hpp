@@ -25,6 +25,7 @@ struct MeshInstance {
     // so a proxy saves most of the shadow cost of dense meshes. nullptr: `mesh` casts itself.
     // A proxy should not extend beyond the mesh (inscribed), or it shadows the mesh's own surface.
     const Mesh* shadow_mesh = nullptr;
+    bool casts_shadow = true; // false: neither the mesh nor shadow_mesh casts
 };
 
 struct Camera {
@@ -89,13 +90,15 @@ private:
         u32 first_vertex, first_triangle, end_triangle;
         const Mesh* mesh;
         u32 instance;     // index into the submitted instances
+        u32 material;     // MeshInstance::material
         bool casts;       // rendered into shadow maps (false when a proxy casts instead, or transparent)
         bool transparent; // binned into transparent_bins_
         bool cull;        // back faces are culled (not two-sided)
     };
 
     void transform(std::span<const MeshInstance> instances, std::span<const MaterialDesc> materials,
-                   const Mat4& view_proj, bool light_space);
+                   const Mat4& view_proj);
+    u32 triangle_grain(u32 triangles) const;
     void assign_fragment_slots(u32 tiles);
     FragmentTile fragment_tile(u32 slot);
     void fit_shadow_cascades(const ShadowSettings& settings, Vec3 key_dir, const Camera& camera,
@@ -103,8 +106,8 @@ private:
     void layout_shadow_maps(const ShadowSettings& settings, const Lighting& lighting);
     void shadow_setup_and_bin(const Lighting& lighting);
     void shadow_raster();
-    void setup_and_bin(std::span<const MeshInstance> instances, const Viewport& vp, u32 tiles_x, u32 tiles);
-    void raster_and_shade(Framebuffer& fb, ShadeFrame& shade, const Camera& camera);
+    void setup_and_bin(const Viewport& vp, u32 tiles_x, u32 tiles);
+    void raster_and_shade(Framebuffer& fb, ShadeFrame& shade);
 
     JobSystem& jobs_;
     FrameStats stats_;
@@ -116,8 +119,6 @@ private:
 
     std::vector<InstanceRange> ranges_;
     u32 shadow_triangles_in_ = 0; // triangles over all ranges, proxies included
-    bool casts_point_shadows_ = false;
-    u32 chunk_grain_ = 0;
     u32 chunks_ = 0;
     std::vector<std::vector<TriSetup>> chunk_setups_; // [chunk] -> setups
     std::vector<const TriSetup*> chunk_ptrs_;         // [chunk] -> chunk_setups_[chunk].data()
@@ -142,7 +143,6 @@ private:
     // Shadow pass. Vertices in light space (x, y across the map, d along the light).
     AlignedArray<float> lx_, ly_, ld_;
     ShadowFrame shadow_; // cascades fitted this frame; depth points into shadow_depth_
-    float shadow_d_near_[kMaxShadowCascades] = {};
     struct ShadowMapInfo {
         u32 res, tiles_x, first_tile;
         usize depth_offset; // into shadow_depth_

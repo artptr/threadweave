@@ -19,6 +19,14 @@ struct Mesh {
     u32 vertex_count() const { return static_cast<u32>(px.size()); }
     u32 triangle_count() const { return static_cast<u32>(indices.size() / 3); }
     void resize_vertices(u32 n);
+    void set_vertex(u32 i, Vec3 p, Vec3 n) { // i < vertex_count()
+        px[i] = p.x;
+        py[i] = p.y;
+        pz[i] = p.z;
+        nx[i] = n.x;
+        ny[i] = n.y;
+        nz[i] = n.z;
+    }
 };
 
 // (p, q) torus knot: tube of `tube_radius` swept along a knot winding p times around the axis
@@ -43,7 +51,8 @@ Mesh make_box(Vec3 half_extent);
 // Faceted double pyramid (crystal): `sides`-gon of `radius` at y = 0, apexes at +top and -bottom.
 Mesh make_bipyramid(u32 sides, float radius, float top, float bottom);
 
-// Appends `src` transformed by `xform` (rotation, translation, uniform scale) to `dst`.
-void append_mesh(Mesh& dst, const Mesh& src, const Mat4& xform);
+// Appends `src` scaled per axis by `prescale`, then transformed by `xform` (rotation, translation,
+// uniform scale), to `dst`.
+void append_mesh(Mesh& dst, const Mesh& src, const Mat4& xform, Vec3 prescale = {1.0f, 1.0f, 1.0f});
 
 } // namespace tw

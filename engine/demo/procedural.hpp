@@ -1,17 +1,13 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "math/hash.hpp"
 #include "math/vec.hpp"
 
 #include <cmath>
 
 // Construction-time helpers shared by the demo scenes: deterministic random numbers and noise.
 namespace tw::demo {
-
-inline float smoothstep(float e0, float e1, float x) {
-    const float t = clamp01((x - e0) / (e1 - e0));
-    return t * t * (3.0f - 2.0f * t);
-}
 
 // Deterministic, platform-independent random numbers (std distributions differ between
 // standard libraries, which would change the scene per platform).
@@ -25,11 +21,7 @@ struct Rng {
 };
 
 inline float lattice(i32 x, i32 z, u32 seed) { // [-1, 1]
-    u32 h = u32(x) * 0x8DA6B343u ^ u32(z) * 0xD8163841u ^ seed * 0xCB1AB31Fu;
-    h ^= h >> 13;
-    h *= 0x5BD1E995u;
-    h ^= h >> 15;
-    return float(h & 0xFFFFFFu) * (2.0f / 16777215.0f) - 1.0f;
+    return float(hash3i(x, z, i32(seed)) & 0xFFFFFFu) * (2.0f / 16777215.0f) - 1.0f;
 }
 
 // 2D value noise in [-1, 1].
@@ -55,6 +47,15 @@ inline float fbm(float x, float z, int octaves, u32 seed) {
         amp *= 0.5f;
     }
     return sum / norm;
+}
+
+// y component of the unit normal of the height field y = height(x, z), by central differences
+// of step e.
+template <class Height>
+float height_normal_y(const Height& height, float x, float z, float e) {
+    const float dx = (height(x + e, z) - height(x - e, z)) / (2.0f * e);
+    const float dz = (height(x, z + e) - height(x, z - e)) / (2.0f * e);
+    return 1.0f / std::sqrt(dx * dx + 1.0f + dz * dz);
 }
 
 } // namespace tw::demo
