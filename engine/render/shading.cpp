@@ -157,7 +157,7 @@ TW_FORCEINLINE bool shadow_cascade_lookup(const ShadowFrame& s, u32 i, Vec3 lp, 
     if (!(edge < limit && z > 0.0f && z < 1.0f)) return false;
     const float o = c.offset * c.inv_half_extent;
     vis = shadow_pcf<3>(c.depth, s.resolution, u + ln.x * o, v + ln.y * o,
-                        z - ln.z * c.offset * c.inv_range + c.bias);
+                        z - ln.z * c.offset * c.inv_range - c.bias);
     return true;
 }
 
@@ -185,14 +185,14 @@ float sun_visibility(const ShadowFrame& s, Vec3 pos, Vec3 n) {
 }
 
 // Lit fraction of a point light's cube map at light-relative position d, `dist` = |d| (receiver
-// normal n): offset along the normal and biased towards the light by amounts that grow with
+// normal n): offset along the normal and biased away from the light by amounts that grow with
 // distance (texel size does), then one bilinear 2x2 lookup on the face the point falls on.
 float point_visibility(const ShadowFrame& s, const float* depth, Vec3 d, float dist, Vec3 n) {
     d += n * (s.point_offset * dist);
     const u32 face = cube_face_of(d);
     const CubeFace& cf = kCubeFaces[face];
     const float w = dot(cf.f, d);
-    const float wb = w - s.point_bias * w;
+    const float wb = w + s.point_bias * w; // away from the light (see ShadowSettings::depth_bias)
     if (!(wb > s.point_near)) return 1.0f;
     const float inv = s.point_scale / w;
     const usize face_texels = usize(s.point_resolution) * s.point_resolution;

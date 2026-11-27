@@ -70,14 +70,19 @@ struct ShadowSettings {
     // size of the scene's largest shadow-casting triangles.
     float caster_reach = 60.0f;
     float normal_offset = 1.5f; // receivers are pushed along their normal by this many texels
-    float depth_bias = 0.5f;    // in texels of the cascade
+    // Receivers are compared this many texels *away* from the light. The map holds back faces, so
+    // where a caster stands on a receiver (column on floor) the stored depth equals the receiver's
+    // own; a bias towards the light would leave a lit, texel-dashed line along every such contact.
+    // Pushed away, a lit surface self-shadows only within this distance of its own far side
+    // (sharp crests, very thin casters), which is cheaper than leaking at every contact.
+    float depth_bias = 0.5f; // in texels of the cascade
 
     // Point lights with PointLight::casts_shadows get a cube map: six 90-degree perspective
     // faces around the light, rendered like the cascades (back faces only, depth only).
     u32 point_resolution = 256;       // texels per cube face side, multiple of kTileSize; 0 = off
     float point_near = 0.05f;         // casters nearer to the light than this are clipped
     float point_normal_offset = 1.5f; // in texels at the receiver's distance
-    float point_depth_bias = 1.0f;    // in texels at the receiver's distance
+    float point_depth_bias = 1.0f;    // in texels at the receiver's distance, away from the light
 };
 
 // Cube map faces in the order +X, -X, +Y, -Y, +Z, -Z: right, up and forward axes, built like
@@ -151,7 +156,7 @@ struct ShadowCascade {
     float inv_half_extent = 1; // light-space units -> map NDC
     float d_far = 0, inv_range = 1;
     float offset = 0;             // normal offset, world units
-    float bias = 0;               // depth bias, depth units
+    float bias = 0;               // depth bias away from the light, depth units
     const float* depth = nullptr; // resolution^2 texels, tiled block-linear like Framebuffer depth
 };
 

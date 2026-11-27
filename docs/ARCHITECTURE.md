@@ -88,7 +88,9 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      ACES tonemap, 4096-entry sRGB LUT. Background pixels shade a procedural sky.
    - Shadows (`sun_visibility`) scale the key light's diffuse and specular terms. Pick the finest
      cascade that contains the point (with room for the filter), offset the receiver along its
-     normal (`normal_offset` texels) plus a small depth bias, then run a 4×4-texel PCF (three
+     normal (`normal_offset` texels) and push it a little *away* from the light (`depth_bias`: the
+     maps hold back faces, so a bias towards the light would leak light along every contact where a
+     caster stands on a receiver), then run a 4×4-texel PCF (three
      bilinear taps per axis, fixed shape). Near a cascade's border it cross-fades into the next
      one; the last fades out to unshadowed. Skipped for pixels the key light can't reach anyway.
    - Ambient occlusion (`ssao_at`, when `Lighting::ao.radius > 0`) scales the hemispheric
