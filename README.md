@@ -10,10 +10,11 @@ Demo scenes (`--scene NAME`):
 - `sanctuary` (default): a ruined ring of columns on an island at golden hour. A gold torus knot
   floats over the altar, six orbs circle it as coloured point lights, and around it are procedural
   terrain, animated water reflecting the sky, a forest of ~500 trees, crystal clusters and height
-  fog, with dynamic cascaded sun shadows. About 244k triangles, ~67 fps at 1280×720 on a 10-core
-  Apple Silicon laptop (~105 fps with `--no-shadows`).
+  fog, with dynamic cascaded sun shadows, and each orb casts shadows from its own light. About
+  244k triangles, ~60 fps at 1280×720 on a 10-core Apple Silicon laptop (~105 fps with
+  `--no-shadows`).
 - `knot`: the milestone-1 scene, a 148k-triangle torus knot casting a shadow on a fogged checker
-  ground, ~110 fps (~200 fps without shadows).
+  ground, ~115 fps (~200 fps without shadows).
   `tw_bench` uses it by default so numbers stay comparable (see [docs/PERFORMANCE.md](docs/PERFORMANCE.md)).
 
 ## How it renders
@@ -28,7 +29,8 @@ A sort-middle, tiled, deferred pipeline:
 
 Sun shadows reuse the same setup, binning and tiled rasterizer, depth only, into cascaded
 orthographic shadow maps that are re-rendered every frame (between steps 1 and 2); shading
-filters them with a 4×4-texel PCF.
+filters them with a 4×4-texel PCF. Point lights can cast shadows too, through cube maps rendered
+in the same pass, and dense meshes can cast through a lower-detail shadow proxy.
 
 The output is bit-identical for any thread count. Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 

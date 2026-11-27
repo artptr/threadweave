@@ -256,6 +256,29 @@ void raster_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float
     const i32 x_end = std::min(t.max_x, tile_x0 + i32(kTileSize) - 1);
     const i32 y_end = std::min(t.max_y, tile_y0 + i32(kTileSize) - 1);
 
+    // Small triangles (common in shadow maps and in the distance) cover only a few pixels: test
+    // those pixels directly instead of running whole 8x8 blocks. Same exact edge functions and
+    // the same depth expression as raster_block, so the result does not depend on the path.
+    const i32 px_begin = std::max(t.min_x, tile_x0), py_begin = std::max(t.min_y, tile_y0);
+    if (x_end - px_begin < 3 && y_end - py_begin < 3) {
+        for (i32 py = py_begin; py <= y_end; ++py)
+            for (i32 px = px_begin; px <= x_end; ++px) {
+                bool inside = true;
+                for (int k = 0; k < 3; ++k) inside &= t.a[k] * px + t.b[k] * py + t.c[k] >= 0;
+                if (!inside) continue;
+                const i32 bx = px & ~(kBlock - 1), by = py & ~(kBlock - 1);
+                const float z_block =
+                    t.z[0] + t.z[1] * (float(bx) + 0.5f - t.ox) + t.z[2] * (float(by) + 0.5f - t.oy);
+                const float z = z_block + t.z[1] * float(px - bx) + t.z[2] * float(py - by);
+                const usize i = tile_local_index(u32(px - tile_x0), u32(py - tile_y0));
+                if (z > tile_depth[i]) {
+                    tile_depth[i] = z;
+                    if constexpr (kWriteId) tile_visibility[i] = id;
+                }
+            }
+        return;
+    }
+
     for (i32 by = y_begin; by <= y_end; by += kBlock) {
         for (i32 bx = x_begin; bx <= x_end; bx += kBlock) {
             BlockEdges be{};

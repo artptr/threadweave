@@ -221,7 +221,10 @@ constexpr Vec3 kOrbColors[SanctuaryScene::kOrbs] = {
 
 SanctuaryScene::SanctuaryScene()
     : terrain_(make_heightfield(kWorldHalf, 256, terrain_height)), water_(make_ground_plane(kWorldHalf, 40)),
-      knot_(make_torus_knot(2, 3, 1.7f, 0.2f, 1024, 32)), orb_(make_uv_sphere(0.3f, 14, 24)) {
+      knot_(make_torus_knot(2, 3, 1.7f, 0.2f, 1024, 32)),
+      // Shadow proxy for the knot: same curve and tube, 1/10 of the triangles. It is set up once
+      // per shadow map it lands in (sun cascades and all six orb cube maps).
+      knot_shadow_(make_torus_knot(2, 3, 1.7f, 0.2f, 256, 12)), orb_(make_uv_sphere(0.3f, 14, 24)) {
     build_forest(foliage_, bark_);
     build_crystals(crystal_violet_, crystal_cyan_);
     build_ruins(floor_, stone_);
@@ -250,7 +253,7 @@ SanctuaryScene::SanctuaryScene()
     instances_[kInstBark] = {&bark_, Mat4::identity(), kMatBark};
     instances_[kInstCrystalViolet] = {&crystal_violet_, Mat4::identity(), kMatCrystalViolet};
     instances_[kInstCrystalCyan] = {&crystal_cyan_, Mat4::identity(), kMatCrystalCyan};
-    instances_[kInstKnot] = {&knot_, Mat4::identity(), kMatGold};
+    instances_[kInstKnot] = {&knot_, Mat4::identity(), kMatGold, &knot_shadow_};
     instances_[kInstShards] = {&shards_, Mat4::identity(), kMatCrystalCyan};
     for (u32 i = 0; i < kOrbs; ++i) instances_[kInstOrb0 + i] = {&orb_, Mat4::identity(), kMatOrb0 + i};
 
@@ -297,7 +300,8 @@ void SanctuaryScene::update(double t) {
         const Vec3 p{r * std::cos(a), kFloorY + 2.6f + 1.3f * std::sin(tf * 0.9f + fi * 1.1f),
                      r * std::sin(a)};
         instances_[kInstOrb0 + i].model = translate(p);
-        lighting_.points[i] = {p, kOrbColors[i] * 10.0f, 10.0f};
+        // Each orb shadows its light (cube map); its own sphere is left out of that map.
+        lighting_.points[i] = {p, kOrbColors[i] * 10.0f, 10.0f, true, kInstOrb0 + i};
     }
 
     const float orbit = 0.7f + tf * 0.07f;

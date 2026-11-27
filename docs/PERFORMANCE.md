@@ -137,3 +137,48 @@ The depth-only raster block is still one vectorized 64-trip loop (`vecreport`: w
 four `raster_block` instantiations), and the light-space transform vectorizes (width 4).
 Scaling of the shadow stage: 5.9× at 8 threads. Follow-ups in ROADMAP (PCF in SoA packets,
 caster culling per cascade, cheaper far cascades).
+
+### 2026-11-27 — orb point-light shadows, shadow proxies, small-triangle raster path
+
+The six sanctuary orbs now shadow their light: one cube map per orb (6 faces × 256²), rendered in
+the same shadow pass as the sun cascades. Two changes keep the cost down:
+
+- **Shadow proxies** (`MeshInstance::shadow_mesh`): the 65k-triangle gold knot casts through a
+  6k-triangle stand-in (same curve and tube radius, 256×12 instead of 1024×32). Without it,
+  every knot triangle went through setup in up to 6 cube maps plus the cascades: shadow pass
+  45 ms single-thread, against 24.6 ms with it. The image differs only along a few shadow-edge
+  pixels.
+- **Small-triangle raster path**: a triangle whose bbox in the tile is ≤ 3×3 pixels is tested
+  per pixel instead of per 8×8 block. Same edge functions, same depth expression: the knot
+  scene's last-frame hash is unchanged. Shadow raster 22.8 → 16.3 ms single-thread with orb
+  cubes (most shadow-map triangles cover a texel or two), main raster CPU −7..15%.
+
+`headless` preset, 150 frames after 20 warmup, one session. "before" = previous commit (sun
+shadows only), "off" = `--shadows 0` (bit-identical to the pre-shadow renderer).
+
+Sanctuary (frame ms):
+
+| threads | off   | before | after  | shadow (before → after) | shade cpu (before → after) | fps after |
+|--------:|------:|-------:|-------:|------------------------:|---------------------------:|----------:|
+| 1       | 66.74 | 94.58  | 111.32 | 19.46 → 24.81           | 61.23 → 71.85              | 9.0       |
+| 2       | 34.07 | 49.47  | 57.94  | 10.51 → 13.75           | 62.90 → 72.80              | 17.3      |
+| 4       | 17.76 | 26.08  | 31.26  | 5.71 → 8.20             | 64.70 → 74.76              | 32.0      |
+| 8       | 9.49  | 14.24  | 16.76  | 3.50 → 4.75             | 64.96 → 74.88              | 59.7      |
+| 10      | 9.08  | 13.76  | 15.98  | 3.46 → 4.51             | 76.15 → 88.20              | 62.6      |
+
+Orb shadows cost +18% frame time at 8 threads. The larger half is shading: up to six cube
+lookups (one bilinear 2×2 each) per lit plaza pixel, +10.6 ms shade CPU. The shadow pass adds
+~1.2 ms wall (the proxy also makes the knot cheaper in the sun cascades). Single-thread shadow
+pass split: setup 11.9 ms, raster 12.7 ms.
+
+Knot scene (no point lights; gains from the small-triangle path):
+
+| threads | frame ms (before → after) | shadow        | rast cpu    |
+|--------:|--------------------------:|--------------:|------------:|
+| 1       | 58.22 → 56.73             | 11.60 → 9.44  | 3.92 → 3.30 |
+| 8       | 9.02 → 8.70               | 2.42 → 2.01   | 4.24 → 3.58 |
+| 10      | 8.98 → 8.31 (120 fps)     | 2.40 → 1.94   | 5.34 → 4.22 |
+
+Knot shade CPU reads ~3% higher (36.70 → 38.07 single-thread) although that scene's shading does
+the same work (no point lights, identical output); likely code layout from the templated PCF.
+Watch it in the next shading change.

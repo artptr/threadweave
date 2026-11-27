@@ -77,17 +77,20 @@ void Pipeline::render(std::span<const MeshInstance> instances, const Camera& cam
 
     const ShadowSettings& ss = lighting.shadow;
     TW_CHECK(ss.cascades <= kMaxShadowCascades);
-    const bool shadows = ss.cascades > 0;
+    TW_CHECK(lighting.point_count <= kMaxPointLights);
     shadow_.cascades = 0;
-    if (shadows) fit_shadow_cascades(ss, lighting.key_dir, camera, aspect);
+    if (ss.cascades > 0) fit_shadow_cascades(ss, lighting.key_dir, camera, aspect);
+    layout_shadow_maps(ss, lighting);
+    const bool shadows = shadow_tiles_ > 0;
+    casts_point_shadows_ = point_slots_ > 0;
 
     Stopwatch sw;
-    transform(instances, view_proj, shadows);
+    transform(instances, view_proj, shadow_.cascades > 0);
     stats_.transform_ms = sw.elapsed_ms();
 
     if (shadows) {
         sw.reset();
-        shadow_setup_and_bin(instances);
+        shadow_setup_and_bin(lighting);
         shadow_raster();
         stats_.shadow_ms = sw.elapsed_ms();
     }
@@ -100,7 +103,6 @@ void Pipeline::render(std::span<const MeshInstance> instances, const Camera& cam
     shade.lighting = lighting;
     shade.shadow = shadow_;
     if (shade.lighting.materials.empty()) shade.lighting.materials = default_materials();
-    TW_CHECK(lighting.point_count <= kMaxPointLights);
     shade.camera_pos = camera.position;
     shade.cam_forward = normalize(camera.target - camera.position);
     shade.cam_right = normalize(cross(shade.cam_forward, camera.up));
@@ -119,27 +121,34 @@ void Pipeline::render(std::span<const MeshInstance> instances, const Camera& cam
 void Pipeline::transform(std::span<const MeshInstance> instances, const Mat4& view_proj, bool light_space) {
     ranges_.clear();
     u32 vertices = 0, triangles = 0;
-    for (const MeshInstance& inst : instances) {
-        TW_CHECK(inst.mesh != nullptr);
-        ranges_.push_back({vertices, triangles, triangles + inst.mesh->triangle_count()});
-        vertices += inst.mesh->vertex_count();
-        triangles += inst.mesh->triangle_count();
+    auto add_range = [&](const Mesh* mesh, u32 instance, bool casts) {
+        ranges_.push_back({vertices, triangles, triangles + mesh->triangle_count(), mesh, instance, casts});
+        vertices += mesh->vertex_count();
+        triangles += mesh->triangle_count();
+    };
+    for (u32 i = 0; i < instances.size(); ++i) {
+        TW_CHECK(instances[i].mesh != nullptr);
+        add_range(instances[i].mesh, i, instances[i].shadow_mesh == nullptr);
     }
-    stats_.triangles_in = triangles;
+    stats_.triangles_in = triangles; // the main view draws only these; proxies follow
+    if (light_space || casts_point_shadows_)
+        for (u32 i = 0; i < instances.size(); ++i)
+            if (instances[i].shadow_mesh) add_range(instances[i].shadow_mesh, i, true);
+    shadow_triangles_in_ = triangles;
 
     for (AlignedArray<float>* s : {&cx_, &cy_, &cz_, &cw_, &wx_, &wy_, &wz_, &nx_, &ny_, &nz_})
         s->resize(vertices);
     if (light_space)
         for (AlignedArray<float>* s : {&lx_, &ly_, &ld_}) s->resize(vertices);
 
-    for (usize i = 0; i < instances.size(); ++i) {
-        const MeshInstance& inst = instances[i];
+    for (const InstanceRange& range : ranges_) {
+        const MeshInstance& inst = instances[range.instance];
         const Mat4 mvp = view_proj * inst.model;
-        const u32 base = ranges_[i].first_vertex;
-        jobs_.parallel_for(inst.mesh->vertex_count(), kVertexGrain, [&](u32, u32 begin, u32 end) {
-            transform_range(mvp, inst.model, *inst.mesh, begin, end, base, cx_.data(), cy_.data(), cz_.data(),
-                            cw_.data(), wx_.data(), wy_.data(), wz_.data(), nx_.data(), ny_.data(),
-                            nz_.data());
+        const u32 base = range.first_vertex;
+        jobs_.parallel_for(range.mesh->vertex_count(), kVertexGrain, [&](u32, u32 begin, u32 end) {
+            transform_range(mvp, inst.model, *range.mesh, begin, end, base, cx_.data(), cy_.data(),
+                            cz_.data(), cw_.data(), wx_.data(), wy_.data(), wz_.data(), nx_.data(),
+                            ny_.data(), nz_.data());
             if (light_space)
                 light_space_range(shadow_.right, shadow_.up, shadow_.fwd, base + begin, base + end,
                                   wx_.data(), wy_.data(), wz_.data(), lx_.data(), ly_.data(), ld_.data());
@@ -231,7 +240,6 @@ void Pipeline::fit_shadow_cascades(const ShadowSettings& ss, Vec3 key_dir, const
     const float ty = std::tan(camera.fovy_radians * 0.5f), tx = ty * aspect;
     const float k2 = tx * tx + ty * ty; // squared slope of the frustum corner rays
     float near = camera.near_z;
-    shadow_depth_.resize(usize(ss.cascades) * res * res);
     for (u32 i = 0; i < ss.cascades; ++i) {
         const float far = ss.splits[i];
         TW_CHECK(far > near);
@@ -250,20 +258,70 @@ void Pipeline::fit_shadow_cascades(const ShadowSettings& ss, Vec3 key_dir, const
         c.inv_range = 1.0f / (c.d_far - shadow_d_near_[i]);
         c.offset = ss.normal_offset * texel;
         c.bias = ss.depth_bias * texel * c.inv_range;
-        c.depth = shadow_depth_.data() + usize(i) * res * res;
         near = far;
     }
     sf.cascades = ss.cascades;
 }
 
-void Pipeline::shadow_setup_and_bin(std::span<const MeshInstance> instances) {
-    const u32 triangles = stats_.triangles_in;
-    const u32 res = shadow_.resolution;
-    const u32 tiles_x = res / kTileSize;
-    const u32 per_cascade = tiles_x * tiles_x;
+void Pipeline::layout_shadow_maps(const ShadowSettings& ss, const Lighting& lighting) {
+    // Every map this frame, in tile order: the sun's cascades, then six cube faces per shadowed
+    // point light. Tiles of all maps form one index space for binning and rasterization.
+    shadow_maps_.clear();
+    u32 tiles = 0;
+    usize texels = 0;
+    auto add_map = [&](u32 res) {
+        const u32 tiles_x = res / kTileSize;
+        shadow_maps_.push_back({res, tiles_x, tiles, texels});
+        tiles += tiles_x * tiles_x;
+        texels += usize(res) * res;
+    };
+    for (u32 c = 0; c < shadow_.cascades; ++c) add_map(shadow_.resolution);
+
+    ShadowFrame& sf = shadow_;
+    sf.point_resolution = 0;
+    for (const float*& d : sf.point_depth) d = nullptr;
+    point_slots_ = 0;
+    if (ss.point_resolution > 0) {
+        const u32 res = ss.point_resolution;
+        TW_CHECK(res >= kTileSize && res % kTileSize == 0 && res <= 4096);
+        TW_CHECK(ss.point_near > 0.0f);
+        for (u32 i = 0; i < lighting.point_count; ++i) {
+            if (!lighting.points[i].casts_shadows) continue;
+            point_slot_light_[point_slots_++] = i;
+            for (int f = 0; f < 6; ++f) add_map(res);
+        }
+        if (point_slots_ > 0) {
+            // Faces span a little more than 90 degrees, leaving 4 texels of border on each side
+            // for the filter and the normal offset at the cube edges.
+            sf.point_resolution = res;
+            sf.point_scale = 1.0f - 8.0f / float(res);
+            sf.point_near = ss.point_near;
+            // A texel at distance D along the face axis is 2 D / (scale * res) wide.
+            const float texel_per_distance = 2.0f / (sf.point_scale * float(res));
+            sf.point_offset = ss.point_normal_offset * texel_per_distance;
+            sf.point_bias = ss.point_depth_bias * texel_per_distance;
+        }
+    }
+
+    shadow_tiles_ = tiles;
+    shadow_depth_.resize(texels);
+    shadow_tile_map_.resize(tiles);
+    for (u32 m = 0; m < shadow_maps_.size(); ++m) {
+        const ShadowMapInfo& info = shadow_maps_[m];
+        std::fill_n(shadow_tile_map_.data() + info.first_tile, info.tiles_x * info.tiles_x, m);
+    }
+    for (u32 c = 0; c < sf.cascades; ++c)
+        sf.cascade[c].depth = shadow_depth_.data() + shadow_maps_[c].depth_offset;
+    for (u32 j = 0; j < point_slots_; ++j)
+        sf.point_depth[point_slot_light_[j]] =
+            shadow_depth_.data() + shadow_maps_[sf.cascades + j * 6].depth_offset;
+}
+
+void Pipeline::shadow_setup_and_bin(const Lighting& lighting) {
+    const u32 triangles = shadow_triangles_in_;
+    const u32 tiles = shadow_tiles_;
     const u32 cascades = shadow_.cascades;
-    const u32 tiles = per_cascade * cascades;
-    shadow_tiles_per_cascade_ = per_cascade;
+    const u32 points = point_slots_;
 
     const u32 grain =
         std::max(kMinTriangleGrain, (triangles + jobs_.thread_count() * 8 - 1) / (jobs_.thread_count() * 8));
@@ -285,7 +343,22 @@ void Pipeline::shadow_setup_and_bin(std::span<const MeshInstance> instances) {
         d_far[c] = sc.d_far;
         inv_range[c] = sc.inv_range;
     }
-    const Viewport vp = Viewport::make(res, res);
+    const Viewport sun_vp =
+        Viewport::make(cascades ? shadow_.resolution : kTileSize, cascades ? shadow_.resolution : kTileSize);
+
+    struct PointCaster {
+        Vec3 pos;
+        float r2;
+        u32 self_instance, first_map;
+    };
+    PointCaster casters[kMaxPointLights];
+    for (u32 j = 0; j < points; ++j) {
+        const PointLight& pl = lighting.points[point_slot_light_[j]];
+        casters[j] = {pl.position, pl.radius * pl.radius, pl.self_instance, cascades + j * 6};
+    }
+    const float pscale = shadow_.point_scale, pnear = shadow_.point_near;
+    const u32 pres = points ? shadow_.point_resolution : kTileSize;
+    const Viewport point_vp = Viewport::make(pres, pres);
 
     jobs_.parallel_for(triangles, grain, [&](u32 chunk, u32 begin, u32 end) {
         std::vector<DepthSetup>& setups = shadow_setups_[chunk];
@@ -293,59 +366,130 @@ void Pipeline::shadow_setup_and_bin(std::span<const MeshInstance> instances) {
         std::vector<u32>* bins = &shadow_bins_[usize(chunk) * tiles];
         for (u32 t = 0; t < tiles; ++t) bins[t].clear();
 
+        auto emit = [&](const DepthSetup& ts, u32 map) {
+            const ShadowMapInfo& info = shadow_maps_[map];
+            const u32 local = static_cast<u32>(setups.size());
+            setups.push_back(ts);
+            std::vector<u32>* mbins = bins + info.first_tile;
+            const i32 tx0 = ts.min_x / i32(kTileSize), tx1 = ts.max_x / i32(kTileSize);
+            const i32 ty0 = ts.min_y / i32(kTileSize), ty1 = ts.max_y / i32(kTileSize);
+            const bool single = tx0 == tx1 && ty0 == ty1;
+            for (i32 ty = ty0; ty <= ty1; ++ty)
+                for (i32 tx = tx0; tx <= tx1; ++tx) {
+                    if (!single &&
+                        !triangle_may_cover(ts, tx * i32(kTileSize), ty * i32(kTileSize), i32(kTileSize)))
+                        continue;
+                    mbins[usize(ty) * info.tiles_x + usize(tx)].push_back(local);
+                }
+        };
+
         usize inst = 0;
         while (ranges_[inst].end_triangle <= begin) ++inst;
 
         DepthSetup clipped[kMaxClippedTriangles];
         for (u32 tri = begin; tri < end; ++tri) {
             while (ranges_[inst].end_triangle <= tri) ++inst;
-            const u32* idx =
-                instances[inst].mesh->indices.data() + usize(tri - ranges_[inst].first_triangle) * 3;
-            const u32 base = ranges_[inst].first_vertex;
+            const InstanceRange& range = ranges_[inst];
+            if (!range.casts) { // a proxy casts for this instance
+                tri = std::min(end, range.end_triangle) - 1;
+                continue;
+            }
+            const u32* idx = range.mesh->indices.data() + usize(tri - range.first_triangle) * 3;
+            const u32 base = range.first_vertex;
             // Vertices 1 and 2 swapped: faces turned away from the light become "front" faces,
             // so back-face culling keeps exactly the faces turned away from the light.
             const u32 vi[3] = {base + idx[0], base + idx[2], base + idx[1]};
-            const float x[3] = {lx_[vi[0]], lx_[vi[1]], lx_[vi[2]]};
-            const float y[3] = {ly_[vi[0]], ly_[vi[1]], ly_[vi[2]]};
-            const float d[3] = {ld_[vi[0]], ld_[vi[1]], ld_[vi[2]]};
-            const float x0 = min3(x[0], x[1], x[2]), x1 = max3(x[0], x[1], x[2]);
-            const float y0 = min3(y[0], y[1], y[2]), y1 = max3(y[0], y[1], y[2]);
-            const float d0 = min3(d[0], d[1], d[2]);
-            // Orthographic light: facing is the same in every cascade (they only scale and shift
-            // light space), so cull here once instead of after a full setup per cascade. Kept:
-            // CCW in light space after the swap above, like the setup's own test.
-            const float facing = (x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0]);
-            if (!(facing > 0.0f)) continue;
 
-            for (u32 c = 0; c < cascades; ++c) {
-                if (x1 < cx[c] - half[c] || x0 > cx[c] + half[c] || y1 < cy[c] - half[c] ||
-                    y0 > cy[c] + half[c] || d0 > d_far[c])
-                    continue;
-                // Orthographic, w = 1. Depth is clamped at the near end ("pancaking"): casters
-                // between the light and the cascade still occlude everything behind them.
-                ClipVertex v[3];
-                for (int k = 0; k < 3; ++k)
-                    v[k] = {(x[k] - cx[c]) * inv_half[c],
-                            (y[k] - cy[c]) * inv_half[c],
-                            std::min((d_far[c] - d[k]) * inv_range[c], 1.0f),
-                            1.0f,
-                            {}};
-                const int n = clip_and_setup_depth(v, vp, true, clipped);
-                for (int s = 0; s < n; ++s) {
-                    const DepthSetup& ts = clipped[s];
-                    const u32 local = static_cast<u32>(setups.size());
-                    setups.push_back(ts);
-                    std::vector<u32>* cbins = bins + usize(c) * per_cascade;
-                    const i32 tx0 = ts.min_x / i32(kTileSize), tx1 = ts.max_x / i32(kTileSize);
-                    const i32 ty0 = ts.min_y / i32(kTileSize), ty1 = ts.max_y / i32(kTileSize);
-                    const bool single = tx0 == tx1 && ty0 == ty1;
-                    for (i32 ty = ty0; ty <= ty1; ++ty)
-                        for (i32 tx = tx0; tx <= tx1; ++tx) {
-                            if (!single && !triangle_may_cover(ts, tx * i32(kTileSize), ty * i32(kTileSize),
-                                                               i32(kTileSize)))
-                                continue;
-                            cbins[usize(ty) * tiles_x + usize(tx)].push_back(local);
+            if (cascades) {
+                const float x[3] = {lx_[vi[0]], lx_[vi[1]], lx_[vi[2]]};
+                const float y[3] = {ly_[vi[0]], ly_[vi[1]], ly_[vi[2]]};
+                const float d[3] = {ld_[vi[0]], ld_[vi[1]], ld_[vi[2]]};
+                const float x0 = min3(x[0], x[1], x[2]), x1 = max3(x[0], x[1], x[2]);
+                const float y0 = min3(y[0], y[1], y[2]), y1 = max3(y[0], y[1], y[2]);
+                const float d0 = min3(d[0], d[1], d[2]);
+                // Orthographic light: facing is the same in every cascade (they only scale and
+                // shift light space), so cull here once instead of after a full setup per
+                // cascade. Kept: CCW in light space after the swap above, like the setup's test.
+                const float facing = (x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0]);
+                for (u32 c = 0; c < cascades && facing > 0.0f; ++c) {
+                    if (x1 < cx[c] - half[c] || x0 > cx[c] + half[c] || y1 < cy[c] - half[c] ||
+                        y0 > cy[c] + half[c] || d0 > d_far[c])
+                        continue;
+                    // Orthographic, w = 1. Depth is clamped at the near end ("pancaking"): casters
+                    // between the light and the cascade still occlude everything behind them.
+                    ClipVertex v[3];
+                    for (int k = 0; k < 3; ++k)
+                        v[k] = {(x[k] - cx[c]) * inv_half[c],
+                                (y[k] - cy[c]) * inv_half[c],
+                                std::min((d_far[c] - d[k]) * inv_range[c], 1.0f),
+                                1.0f,
+                                {}};
+                    const int n = clip_and_setup_depth(v, sun_vp, true, clipped);
+                    for (int s = 0; s < n; ++s) emit(clipped[s], c);
+                }
+            }
+
+            if (points) {
+                const Vec3 p[3] = {{wx_[vi[0]], wy_[vi[0]], wz_[vi[0]]},
+                                   {wx_[vi[1]], wy_[vi[1]], wz_[vi[1]]},
+                                   {wx_[vi[2]], wy_[vi[2]], wz_[vi[2]]}};
+                const Vec3 lo{min3(p[0].x, p[1].x, p[2].x), min3(p[0].y, p[1].y, p[2].y),
+                              min3(p[0].z, p[1].z, p[2].z)};
+                const Vec3 hi{max3(p[0].x, p[1].x, p[2].x), max3(p[0].y, p[1].y, p[2].y),
+                              max3(p[0].z, p[1].z, p[2].z)};
+                // Normal of the swapped triangle: it points towards the light exactly when the
+                // original face is turned away from it.
+                const Vec3 ng = cross(p[1] - p[0], p[2] - p[0]);
+                for (u32 j = 0; j < points; ++j) {
+                    const PointCaster& pc = casters[j];
+                    if (range.instance == pc.self_instance) continue;
+                    const Vec3 L = pc.pos;
+                    const Vec3 out{std::max({lo.x - L.x, 0.0f, L.x - hi.x}),
+                                   std::max({lo.y - L.y, 0.0f, L.y - hi.y}),
+                                   std::max({lo.z - L.z, 0.0f, L.z - hi.z})};
+                    if (dot(out, out) >= pc.r2) continue;      // outside the light's radius
+                    if (!(dot(ng, L - p[0]) > 0.0f)) continue; // faces the light: not a caster here
+                    const Vec3 d[3] = {p[0] - L, p[1] - L, p[2] - L};
+                    // Fast path: a triangle whose vertices all lie on one face, away from that
+                    // face's border (|s.d|, |u.d| < scale * f.d), cannot reach any neighbouring
+                    // face's widened frustum; that cone is convex, so the whole triangle stays
+                    // inside it. Typical for small triangles; others try all six faces.
+                    u32 f_begin = 0, f_end = 6;
+                    {
+                        const u32 f = cube_face_of(d[0]);
+                        const CubeFace& cf = kCubeFaces[f];
+                        bool inside = true;
+                        for (int k = 0; k < 3; ++k) {
+                            const float lim = pscale * dot(cf.f, d[k]);
+                            inside &= std::fabs(dot(cf.s, d[k])) < lim && std::fabs(dot(cf.u, d[k])) < lim;
                         }
+                        if (inside) {
+                            f_begin = f;
+                            f_end = f + 1;
+                        }
+                    }
+                    for (u32 f = f_begin; f < f_end; ++f) {
+                        const CubeFace& cf = kCubeFaces[f];
+                        float x[3], y[3], w[3];
+                        for (int k = 0; k < 3; ++k) {
+                            x[k] = pscale * dot(cf.s, d[k]);
+                            y[k] = pscale * dot(cf.u, d[k]);
+                            w[k] = dot(cf.f, d[k]);
+                        }
+                        // Trivial reject against the face frustum and its near plane.
+                        if ((x[0] > w[0] && x[1] > w[1] && x[2] > w[2]) ||
+                            (x[0] < -w[0] && x[1] < -w[1] && x[2] < -w[2]) ||
+                            (y[0] > w[0] && y[1] > w[1] && y[2] > w[2]) ||
+                            (y[0] < -w[0] && y[1] < -w[1] && y[2] < -w[2]) ||
+                            (w[0] < pnear && w[1] < pnear && w[2] < pnear))
+                            continue;
+                        // Reverse-Z infinite perspective: z_clip = near, w = distance along the
+                        // face axis. Facing was decided above, so no culling in the setup.
+                        ClipVertex v[3];
+                        for (int k = 0; k < 3; ++k) v[k] = {x[k], y[k], pnear, w[k], {}};
+                        const int n = clip_and_setup_depth(v, point_vp, false, clipped);
+                        for (int s = 0; s < n; ++s) emit(clipped[s], pc.first_map + f);
+                    }
                 }
             }
         }
@@ -357,15 +501,14 @@ void Pipeline::shadow_setup_and_bin(std::span<const MeshInstance> instances) {
 }
 
 void Pipeline::shadow_raster() {
-    const u32 per_cascade = shadow_tiles_per_cascade_;
-    const u32 tiles = per_cascade * shadow_.cascades;
-    const u32 tiles_x = shadow_.resolution / kTileSize;
+    const u32 tiles = shadow_tiles_;
     // Depth-only max is order independent, but bins are still walked in chunk order.
     jobs_.parallel_for(tiles, 1, [&](u32, u32 tile, u32) {
-        const u32 local = tile % per_cascade;
-        const i32 x0 = i32(local % tiles_x * kTileSize);
-        const i32 y0 = i32(local / tiles_x * kTileSize);
-        float* depth = shadow_depth_.data() + usize(tile) * kTilePixels;
+        const ShadowMapInfo& info = shadow_maps_[shadow_tile_map_[tile]];
+        const u32 local = tile - info.first_tile;
+        const i32 x0 = i32(local % info.tiles_x * kTileSize);
+        const i32 y0 = i32(local / info.tiles_x * kTileSize);
+        float* depth = shadow_depth_.data() + info.depth_offset + usize(local) * kTilePixels;
         std::fill_n(depth, kTilePixels, 0.0f);
         for (u32 c = 0; c < shadow_chunks_; ++c) {
             const DepthSetup* setups = shadow_ptrs_[c];

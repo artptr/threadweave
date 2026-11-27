@@ -83,7 +83,7 @@ int main(int argc, char** argv) {
         for (u32 f = 0; f < warmup + frames; ++f) {
             scene.update(f / 60.0);
             Lighting lighting = scene.lighting();
-            if (!shadows) lighting.shadow.cascades = 0;
+            if (!shadows) lighting.shadow.cascades = lighting.shadow.point_resolution = 0;
             Stopwatch sw;
             pipeline.render(scene.instances(), scene.camera(), lighting, fb);
             const double ms = sw.elapsed_ms();

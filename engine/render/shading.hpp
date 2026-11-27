@@ -40,11 +40,16 @@ enum Material : u32 {
 std::span<const MaterialDesc> default_materials();
 
 inline constexpr u32 kMaxPointLights = 8;
+inline constexpr u32 kNoInstance = 0xFFFFFFFFu;
 
 struct PointLight {
     Vec3 position{};
     Vec3 color{};          // intensity at distance ~1
     float radius = 1.0f;   // influence ends smoothly here
+    bool casts_shadows = false; // cube shadow map, see ShadowSettings::point_resolution
+    // Index of the MeshInstance that is this light's visible body (a glowing bulb or orb). It is
+    // left out of the light's own shadow map; it would otherwise enclose the light completely.
+    u32 self_instance = kNoInstance;
 };
 
 inline constexpr u32 kMaxShadowCascades = 4;
@@ -66,7 +71,37 @@ struct ShadowSettings {
     float caster_reach = 60.0f;
     float normal_offset = 1.5f; // receivers are pushed along their normal by this many texels
     float depth_bias = 0.5f;    // in texels of the cascade
+
+    // Point lights with PointLight::casts_shadows get a cube map: six 90-degree perspective
+    // faces around the light, rendered like the cascades (back faces only, depth only).
+    u32 point_resolution = 256;       // texels per cube face side, multiple of kTileSize; 0 = off
+    float point_near = 0.05f;         // casters nearer to the light than this are clipped
+    float point_normal_offset = 1.5f; // in texels at the receiver's distance
+    float point_depth_bias = 1.0f;    // in texels at the receiver's distance
 };
+
+// Cube map faces in the order +X, -X, +Y, -Y, +Z, -Z: right, up and forward axes, built like
+// look_at so faces turned towards the light are CCW in face NDC. Face NDC of a light-relative
+// point d: x = s.d / f.d, y = u.d / f.d (scaled by ShadowFrame::point_scale), depth near / f.d.
+struct CubeFace {
+    Vec3 s, u, f;
+};
+inline constexpr CubeFace make_cube_face(Vec3 f, Vec3 up) {
+    const Vec3 s = cross(f, up);
+    return {s, cross(s, f), f};
+}
+inline constexpr CubeFace kCubeFaces[6] = {
+    make_cube_face({1, 0, 0}, {0, 1, 0}), make_cube_face({-1, 0, 0}, {0, 1, 0}),
+    make_cube_face({0, 1, 0}, {0, 0, 1}), make_cube_face({0, -1, 0}, {0, 0, 1}),
+    make_cube_face({0, 0, 1}, {0, 1, 0}), make_cube_face({0, 0, -1}, {0, 1, 0}),
+};
+// Index of the cube face a light-relative direction falls on.
+inline u32 cube_face_of(Vec3 d) {
+    const float ax = std::fabs(d.x), ay = std::fabs(d.y), az = std::fabs(d.z);
+    if (ax >= ay && ax >= az) return d.x >= 0.0f ? 0u : 1u;
+    if (ay >= az) return d.y >= 0.0f ? 2u : 3u;
+    return d.z >= 0.0f ? 4u : 5u;
+}
 
 struct Lighting {
     Vec3 key_dir{0.4f, 0.8f, 0.35f}; // towards the light, normalized by the pipeline
@@ -111,6 +146,14 @@ struct ShadowFrame {
     u32 resolution = 0;
     Vec3 right, up, fwd; // light basis; fwd is the direction the light travels
     ShadowCascade cascade[kMaxShadowCascades];
+
+    // Point-light cube maps. Faces cover slightly more than 90 degrees: face NDC is scaled by
+    // point_scale < 1, which leaves a border of texels for the filter at the cube edges.
+    u32 point_resolution = 0;
+    float point_scale = 1.0f;
+    float point_near = 0.05f;
+    float point_offset = 0.0f, point_bias = 0.0f;   // texels per unit of distance from the light
+    const float* point_depth[kMaxPointLights] = {}; // 6 faces * res^2, tiled; nullptr: unshadowed
 };
 
 // Per-frame constants the deferred shading pass needs to reconstruct view rays and positions.

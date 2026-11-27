@@ -20,11 +20,17 @@
 
 1. **Transform** (`Pipeline::transform`): `parallel_for` over vertices of each instance. Inputs and
    outputs are SoA float streams; the loop is plain multiply-adds with `TW_RESTRICT` and vectorizes.
-   Produces clip-space position, world position and world normal, and, when shadows are on,
-   light-space position (two coordinates across the shadow map, one along the light).
+   Produces clip-space position, world position and world normal, and, when sun shadows are on,
+   light-space position (two coordinates across the shadow map, one along the light). Shadow
+   proxies (`MeshInstance::shadow_mesh`) are transformed after all instances, only when some
+   shadow map is rendered; the main view never draws them.
 
-S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `shadow_setup_and_bin`, `shadow_raster`), only
-   when `Lighting::shadow.cascades > 0`. Cascaded shadow maps for the key light:
+S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shadow_setup_and_bin`,
+   `shadow_raster`), when `Lighting::shadow` enables sun cascades or some `PointLight` has
+   `casts_shadows`. All shadow maps of the frame (sun cascades, then six cube faces per shadowed
+   point light) share one tile index space, so one setup pass and one raster pass cover them all.
+   Instances with a `shadow_mesh` cast through that lower-detail proxy instead of their mesh.
+   Cascaded shadow maps for the key light:
    - each cascade is an orthographic map fitted to the bounding sphere of one view-frustum slice
      (`ShadowSettings::splits`). The radius depends only on the projection, so the map scale never
      changes as the camera turns, and the centre is snapped to whole texels so the texel grid stays
@@ -37,7 +43,14 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `shadow_setup_and_bin`, `sh
      which removes most acne without large biases. Casters should be closed meshes;
    - depth is clamped at the cascade's near end ("pancaking"), so casters between the light and the
      cascade, such as mountains, still occlude;
-   - raster: `parallel_for` over the tiles of all cascades, depth only (`raster_depth_in_tile`,
+   Cube maps for point lights (`ShadowSettings::point_resolution` per face):
+   - six reverse-Z perspective faces around the light (`kCubeFaces`), each a little wider than
+     90° (NDC scaled by `ShadowFrame::point_scale`) so the filter has border texels at cube edges;
+   - per triangle and light: radius test against the triangle's bbox, facing decided once in
+     world space (again only faces turned away from the light are kept), then the faces whose
+     frustum the triangle touches. A triangle well inside one face skips the other five. The
+     light's own visible body (`PointLight::self_instance`) is left out of its map;
+   - raster: `parallel_for` over the tiles of all maps, depth only (`raster_depth_in_tile`,
      the same 64-trip block kernel without the id store). Max-depth is order independent, so the
      maps are deterministic regardless of scheduling.
 
@@ -57,7 +70,9 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `shadow_setup_and_bin`, `sh
    - Clear tile, then walk bins **in chunk order** — this is submission order, which makes the result
      independent of thread count.
    - `raster_triangle_in_tile` walks 8×8 blocks: reject blocks outside any edge, take a test-free fast
-     path for blocks fully inside, otherwise test per pixel. Each block is 64 consecutive elements
+     path for blocks fully inside, otherwise test per pixel. Triangles whose bbox within the tile
+     is at most 3×3 pixels skip the blocks and test those pixels directly with the same exact edge
+     functions and depth expression (output is identical). Each block is 64 consecutive elements
      (block-linear layout), so the kernel is one flat 64-trip loop in 32-bit lanes with branch-free
      selects, which auto-vectorizes at full width. Depth test is reverse-Z GREATER.
    - Visibility buffer: raster writes only depth + a triangle id (`chunk << 22 | local`). Overdraw
@@ -74,7 +89,9 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `shadow_setup_and_bin`, `sh
      normal (`normal_offset` texels) plus a small depth bias, then run a 4×4-texel PCF (three
      bilinear taps per axis, fixed shape). Near a cascade's border it cross-fades into the next
      one; the last fades out to unshadowed. Skipped for pixels the key light can't reach anyway.
-     Point lights are unshadowed.
+   - Point-light shadows (`point_visibility`) scale that light's diffuse and specular where it
+     reaches the surface (n·l > 0): offset and bias grow with distance from the light (texel size
+     does), then one bilinear 2×2 lookup on the cube face the point falls on.
 
 ## Threading model
 
@@ -87,8 +104,9 @@ and the caller blocks until all workers have left the batch. It is deliberately 
 
 - Framebuffer planes are 64-byte aligned and padded to whole tiles, so block loops never need
   edge-of-screen branches.
-- Shadow maps (`Pipeline::shadow_depth_`, cascades × resolution², 4 MiB per 1024² cascade) use the
-  same tiled block-linear layout as framebuffer depth.
+- Shadow maps (`Pipeline::shadow_depth_`: sun cascades, 4 MiB per 1024² cascade, then 6 faces
+  per shadowed point light, 1.5 MiB per light at 256²) use the same tiled block-linear layout as
+  framebuffer depth.
 - Colour is linear (row `stride`) for presentation. Depth and visibility are **tiled block-linear**:
   tiles of 64×64 stored contiguously, 8×8 blocks contiguous inside a tile, pixels row-major inside a
   block. Use `Framebuffer::tiled_index` / `depth_at` / `visibility_at` to address them; never assume

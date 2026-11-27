@@ -18,6 +18,11 @@ struct MeshInstance {
     const Mesh* mesh = nullptr;
     Mat4 model = Mat4::identity(); // rotation + translation + uniform scale only
     u32 material = kMaterialMetal; // index into Lighting::materials (or default_materials())
+    // Optional lower-detail stand-in that casts this instance's shadows (same transform). Shadow
+    // maps rarely resolve fine tessellation, and every caster is set up once per map it touches,
+    // so a proxy saves most of the shadow cost of dense meshes. nullptr: `mesh` casts itself.
+    // A proxy should not extend beyond the mesh (inscribed), or it shadows the mesh's own surface.
+    const Mesh* shadow_mesh = nullptr;
 };
 
 struct Camera {
@@ -30,13 +35,13 @@ struct Camera {
 
 struct FrameStats {
     double transform_ms = 0, setup_ms = 0, raster_ms = 0, total_ms = 0; // wall clock
-    double shadow_ms = 0; // wall clock: shadow map setup + raster (all cascades)
+    double shadow_ms = 0; // wall clock: shadow map setup + raster (sun cascades + point cubes)
     // CPU time summed over all tile jobs (all threads); splits raster_ms into its two halves.
     double raster_cpu_ms = 0, shade_cpu_ms = 0;
     u32 triangles_in = 0;    // submitted
     u32 triangles_setup = 0; // survived culling/clipping (after fan split)
     u32 setup_chunks = 0;
-    u32 shadow_triangles = 0; // depth setups over all cascades
+    u32 shadow_triangles = 0; // depth setups over all shadow maps
 };
 
 // Sort-middle tiled renderer:
@@ -47,7 +52,8 @@ struct FrameStats {
 //                  order, so output is identical for any thread count), fills a depth+visibility
 //                  buffer, then shades every visible pixel exactly once (deferred, no overdraw cost)
 // When Lighting::shadow enables it, a shadow pass runs between 1 and 2: the same setup/bin and
-// tiled raster, depth only, into one orthographic map per cascade (see ShadowSettings).
+// tiled raster, depth only, into one orthographic map per sun cascade and a cube map (six
+// perspective faces) per shadowed point light (see ShadowSettings).
 class Pipeline {
 public:
     explicit Pipeline(JobSystem& jobs) : jobs_(jobs) {}
@@ -60,14 +66,19 @@ public:
     const ShadowFrame& shadow_frame() const { return shadow_; }
 
 private:
+    // Transformed geometry: one range per instance, then one per shadow proxy.
     struct InstanceRange {
         u32 first_vertex, first_triangle, end_triangle;
+        const Mesh* mesh;
+        u32 instance; // index into the submitted instances
+        bool casts;   // rendered into shadow maps (false when a proxy casts instead)
     };
 
     void transform(std::span<const MeshInstance> instances, const Mat4& view_proj, bool light_space);
     void fit_shadow_cascades(const ShadowSettings& settings, Vec3 key_dir, const Camera& camera,
                              float aspect);
-    void shadow_setup_and_bin(std::span<const MeshInstance> instances);
+    void layout_shadow_maps(const ShadowSettings& settings, const Lighting& lighting);
+    void shadow_setup_and_bin(const Lighting& lighting);
     void shadow_raster();
     void setup_and_bin(std::span<const MeshInstance> instances, const Viewport& vp, u32 tiles_x, u32 tiles);
     void raster_and_shade(Framebuffer& fb, const ShadeFrame& shade);
@@ -81,6 +92,8 @@ private:
     AlignedArray<float> nx_, ny_, nz_;
 
     std::vector<InstanceRange> ranges_;
+    u32 shadow_triangles_in_ = 0; // triangles over all ranges, proxies included
+    bool casts_point_shadows_ = false;
     u32 chunk_grain_ = 0;
     u32 chunks_ = 0;
     std::vector<std::vector<TriSetup>> chunk_setups_; // [chunk] -> setups
@@ -92,9 +105,17 @@ private:
     AlignedArray<float> lx_, ly_, ld_;
     ShadowFrame shadow_; // cascades fitted this frame; depth points into shadow_depth_
     float shadow_d_near_[kMaxShadowCascades] = {};
-    u32 shadow_tiles_per_cascade_ = 0;
+    struct ShadowMapInfo {
+        u32 res, tiles_x, first_tile;
+        usize depth_offset; // into shadow_depth_
+    };
+    std::vector<ShadowMapInfo> shadow_maps_; // sun cascades, then 6 cube faces per point slot
+    std::vector<u32> shadow_tile_map_;       // shadow tile -> index into shadow_maps_
+    u32 shadow_tiles_ = 0;
+    u32 point_slots_ = 0;                        // shadowed point lights this frame
+    u32 point_slot_light_[kMaxPointLights] = {}; // slot -> index into Lighting::points
     u32 shadow_chunks_ = 0;
-    AlignedArray<float> shadow_depth_;                   // [cascade][tile][kTilePixels], block-linear
+    AlignedArray<float> shadow_depth_;                   // [map][tile][kTilePixels], block-linear
     std::vector<std::vector<DepthSetup>> shadow_setups_; // [chunk] -> setups
     std::vector<const DepthSetup*> shadow_ptrs_;
     std::vector<std::vector<u32>> shadow_bins_; // [chunk * shadow tiles + tile]

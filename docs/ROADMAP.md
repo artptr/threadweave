@@ -20,7 +20,7 @@ presenters, tests (fill rule, clipping, determinism), benchmark, CI.
       4×4 PCF
 - [ ] Shadow cost: shade PCF in SoA packets, skip shadow tiles/cascades no receiver samples,
       per-cascade caster culling (clusters), cheaper far cascades (lower resolution)
-- [ ] Point-light shadows (cube or dual-paraboloid maps) for the sanctuary orbs
+- [x] Point-light shadows: cube maps for the sanctuary orbs, shadow proxies for dense casters
 - [ ] Anti-aliasing: 4× MSAA in the visibility buffer, or temporal AA with jittered projection
 - [ ] Screen-space ambient occlusion from the depth plane
 - [ ] Textures with mipmapping (trilinear, cache-friendly tiled/swizzled storage)

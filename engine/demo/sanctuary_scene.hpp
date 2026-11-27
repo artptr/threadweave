@@ -57,7 +57,7 @@ private:
     };
 
     Mesh terrain_, water_, floor_, stone_, foliage_, bark_, crystal_violet_, crystal_cyan_;
-    Mesh knot_, shards_, orb_;
+    Mesh knot_, knot_shadow_, shards_, orb_;
     std::array<MaterialDesc, kMatCount> materials_{};
     std::array<MeshInstance, kInstCount> instances_{};
     Camera camera_;

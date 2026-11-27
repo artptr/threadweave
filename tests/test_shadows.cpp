@@ -105,3 +105,83 @@ TW_TEST(shadow_falls_under_occluder_only) {
     project(cam, on, {5.0f, 2.1f, 0.0f}, x, y);
     TW_EXPECT(std::abs(int(luma(on, x, y)) - int(luma(off, x, y))) <= 3);
 }
+
+namespace {
+
+// Point light 4 units over a ground plane, inside its own visible sphere, with a box between the
+// light and the ground at x = 1.5. Sun and fill are off, ambient is faint.
+struct PointScene {
+    Mesh ground = make_ground_plane(20.0f, 8);
+    Mesh bulb = make_uv_sphere(0.3f, 8, 12);
+    Mesh box = make_box({0.5f, 0.5f, 0.5f});
+    Mesh offset_box; // the same box 1.5 units further along +x, as a stand-in caster
+    MaterialDesc materials[1] = {{ShadingModel::kMatte, {0.7f, 0.7f, 0.7f}, 0.0f, {}, 0.0f, {}}};
+    std::vector<MeshInstance> instances;
+    Camera cam;
+    Lighting lighting;
+
+    PointScene() {
+        append_mesh(offset_box, box, translate({1.5f, 0.0f, 0.0f}));
+        const Vec3 light{0.0f, 4.0f, 0.0f};
+        instances = {{&ground, Mat4::identity(), 0},
+                     {&bulb, translate(light), 0},
+                     {&box, translate({1.5f, 2.0f, 0.0f}), 0}};
+        cam.position = {0.0f, 9.0f, 9.0f};
+        cam.target = {0.0f, 0.0f, 0.0f};
+        lighting.key_color = {}; // only the point light lights the scene (and a little sky)
+        lighting.fill_color = {};
+        lighting.sky_zenith = {0.02f, 0.02f, 0.02f};
+        lighting.ground_ambient = {0.02f, 0.02f, 0.02f};
+        lighting.fog_density = 0.0f;
+        lighting.materials = materials;
+        lighting.point_count = 1;
+        lighting.points[0] = {light, {40.0f, 40.0f, 40.0f}, 12.0f, true, 1};
+    }
+};
+
+} // namespace
+
+TW_TEST(point_light_shadow_falls_behind_occluder) {
+    PointScene s;
+    Lighting off = s.lighting;
+    off.shadow.point_resolution = 0;
+    JobSystem jobs(4);
+    Pipeline pipeline(jobs);
+    Framebuffer on_fb(320, 180), off_fb(320, 180);
+    pipeline.render(s.instances, s.cam, s.lighting, on_fb);
+    TW_EXPECT(pipeline.shadow_frame().point_depth[0] != nullptr);
+    TW_EXPECT(pipeline.stats().shadow_triangles > 0);
+    pipeline.render(s.instances, s.cam, off, off_fb);
+    TW_EXPECT(pipeline.shadow_frame().point_depth[0] == nullptr);
+
+    u32 x, y;
+    // Light (0,4,0) through the box centre (1.5,2,0) hits the ground at (3,0,0).
+    project(s.cam, on_fb, {3.0f, 0.0f, 0.0f}, x, y);
+    TW_EXPECT(luma(on_fb, x, y) * 10 < luma(off_fb, x, y) * 6);
+    // Open ground around the light stays lit: in particular the light's own sphere (its
+    // self_instance) must not occlude it.
+    for (const Vec3 p : {Vec3{-3.0f, 0.0f, 0.0f}, Vec3{0.0f, 0.0f, 3.0f}, Vec3{0.0f, 0.0f, -2.5f}}) {
+        project(s.cam, on_fb, p, x, y);
+        TW_EXPECT(std::abs(int(luma(on_fb, x, y)) - int(luma(off_fb, x, y))) <= 3);
+    }
+}
+
+TW_TEST(shadow_proxy_casts_instead_of_mesh) {
+    // The box keeps its transform but casts through a stand-in moved 1.5 units along x: the
+    // shadow moves with the stand-in, and the real box no longer casts.
+    PointScene s;
+    s.instances[2].shadow_mesh = &s.offset_box; // stand-in centred at (3, 2, 0)
+    JobSystem jobs(2);
+    Pipeline pipeline(jobs);
+    Framebuffer with_proxy(320, 180), plain(320, 180);
+    pipeline.render(s.instances, s.cam, s.lighting, with_proxy);
+    PointScene ref;
+    pipeline.render(ref.instances, ref.cam, ref.lighting, plain);
+
+    u32 x, y;
+    project(s.cam, with_proxy, {3.0f, 0.0f, 0.0f}, x, y); // under the real box: no longer shadowed
+    TW_EXPECT(luma(with_proxy, x, y) * 10 > luma(plain, x, y) * 13);
+    // Light (0,4,0) through the stand-in's centre (3,2,0) hits the ground at (6,0,0).
+    project(s.cam, with_proxy, {6.0f, 0.0f, 0.0f}, x, y);
+    TW_EXPECT(luma(with_proxy, x, y) * 10 < luma(plain, x, y) * 6);
+}

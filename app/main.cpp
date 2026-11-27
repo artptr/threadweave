@@ -33,7 +33,7 @@ void usage() {
         "  --out DIR           headless output directory (default out)\n"
         "  --save-every K      headless: also save every K-th frame\n"
         "  --scene NAME        %.*s (default sanctuary)\n"
-        "  --no-shadows        disable shadow maps\n",
+        "  --no-shadows        disable shadow maps (sun and point lights)\n",
         int(tw::kSceneNames.size()), tw::kSceneNames.data());
 }
 
@@ -109,7 +109,7 @@ int main(int argc, char** argv) {
         const double t = opt.headless ? frame / 60.0 : tw::now_seconds() - start;
         scene.update(t);
         tw::Lighting lighting = scene.lighting();
-        if (!opt.shadows) lighting.shadow.cascades = 0;
+        if (!opt.shadows) lighting.shadow.cascades = lighting.shadow.point_resolution = 0;
         pipeline.render(scene.instances(), scene.camera(), lighting, fb);
         const tw::FrameStats& s = pipeline.stats();
         sum_ms += s.total_ms;

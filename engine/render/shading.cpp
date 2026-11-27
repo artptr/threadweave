@@ -65,9 +65,13 @@ Vec3 sky_color(const ShadeFrame& f, Vec3 dir, Vec3 key_dir) {
 
 TW_FORCEINLINE float fract(float x) { return x - std::floor(x); }
 
+float point_visibility(const ShadowFrame& s, const float* depth, Vec3 d, float dist, Vec3 n);
+
 // Diffuse + Blinn specular from the scene's point lights, with a smooth windowed inverse-square
-// falloff that reaches exactly zero at the light's radius.
-TW_FORCEINLINE Vec3 point_lights(const Lighting& L, Vec3 pos, Vec3 n, Vec3 v, Vec3 albedo, float spec_k) {
+// falloff that reaches exactly zero at the light's radius. Lights with a cube map are shadowed
+// where they light the surface (n.l > 0).
+TW_FORCEINLINE Vec3 point_lights(const Lighting& L, const ShadowFrame& sf, Vec3 pos, Vec3 n, Vec3 v,
+                                 Vec3 albedo, float spec_k) {
     Vec3 sum{};
     for (u32 i = 0; i < L.point_count; ++i) {
         const PointLight& pl = L.points[i];
@@ -75,12 +79,18 @@ TW_FORCEINLINE Vec3 point_lights(const Lighting& L, Vec3 pos, Vec3 n, Vec3 v, Ve
         const float d2 = dot(d, d);
         const float r2 = pl.radius * pl.radius;
         if (d2 >= r2) continue;
-        const Vec3 l = d * (1.0f / std::sqrt(d2));
+        const float inv_dist = 1.0f / std::sqrt(d2);
+        const Vec3 l = d * inv_dist;
         const float x = 1.0f - d2 / r2;
         const float atten = x * x / (1.0f + d2);
         const float ndl = max0(dot(n, l));
+        float vis = 1.0f;
+        if (sf.point_depth[i] && ndl > 0.0f) {
+            vis = point_visibility(sf, sf.point_depth[i], pos - pl.position, d2 * inv_dist, n);
+            if (vis == 0.0f) continue;
+        }
         const float s = pow64(max0(dot(n, normalize(l + v))));
-        sum += pl.color * albedo * (atten * ndl) + pl.color * (atten * spec_k * s);
+        sum += (pl.color * albedo * (atten * ndl) + pl.color * (atten * spec_k * s)) * vis;
     }
     return sum;
 }
@@ -108,33 +118,39 @@ TW_FORCEINLINE u32 tiled_row(u32 y, u32 tiles_x) {
     return (y / kTileSize) * tiles_x * kTilePixels + tile_local_index(0, y % kTileSize);
 }
 
-// Lit fraction around map NDC (u, v) for receiver depth z (bias included): 4x4-texel PCF made
-// of three bilinear taps per axis one texel apart, i.e. per-axis texel weights (1-f, 1, 1, f) / 3.
+// Lit fraction around map NDC (u, v) for receiver depth z (bias included), as kTaps bilinear
+// taps per axis one texel apart: per-axis texel weights (1-f, 1, ..., 1, f) / kTaps. kTaps = 3 is
+// a 4x4-texel tent (sun), kTaps = 1 a single bilinear 2x2 lookup (point lights).
 // Fixed shape, no data-dependent branches; indices are clamped so it never reads outside the map.
-TW_FORCEINLINE float shadow_pcf(const ShadowCascade& c, u32 res, float u, float v, float z) {
+template <int kTaps>
+TW_FORCEINLINE float shadow_pcf(const float* TW_RESTRICT depth, u32 res, float u, float v, float z) {
+    constexpr int kTexels = kTaps + 1;
     const float half = 0.5f * float(res);
     const float sx = u * half + (half - 0.5f); // texel centres at integers, as rasterized
     const float sy = (half - 0.5f) - v * half; // map y points down like the screen
     const float flx = std::floor(sx), fly = std::floor(sy);
     const float fx = sx - flx, fy = sy - fly;
-    const i32 x0 = i32(flx) - 1, y0 = i32(fly) - 1;
+    const i32 x0 = i32(flx) - (kTaps - 1) / 2, y0 = i32(fly) - (kTaps - 1) / 2;
     const i32 last = i32(res) - 1;
     const u32 tiles_x = res / kTileSize;
-    u32 col[4], row[4];
-    for (i32 k = 0; k < 4; ++k) {
+    u32 col[kTexels], row[kTexels];
+    float wx[kTexels], wy[kTexels];
+    for (i32 k = 0; k < kTexels; ++k) {
         col[k] = tiled_col(u32(std::clamp(x0 + k, 0, last)));
         row[k] = tiled_row(u32(std::clamp(y0 + k, 0, last)), tiles_x);
+        wx[k] = wy[k] = 1.0f;
     }
-    const float wx[4] = {1.0f - fx, 1.0f, 1.0f, fx};
-    const float wy[4] = {1.0f - fy, 1.0f, 1.0f, fy};
-    const float* TW_RESTRICT depth = c.depth;
+    wx[0] = 1.0f - fx;
+    wx[kTaps] = fx;
+    wy[0] = 1.0f - fy;
+    wy[kTaps] = fy;
     float sum = 0.0f;
-    for (int j = 0; j < 4; ++j) {
+    for (int j = 0; j < kTexels; ++j) {
         float rs = 0.0f;
-        for (int k = 0; k < 4; ++k) rs += z >= depth[row[j] + col[k]] ? wx[k] : 0.0f;
+        for (int k = 0; k < kTexels; ++k) rs += z >= depth[row[j] + col[k]] ? wx[k] : 0.0f;
         sum += wy[j] * rs;
     }
-    return sum * (1.0f / 9.0f);
+    return sum * (1.0f / float(kTaps * kTaps));
 }
 
 // Looks pos up in cascade i. False if it lies outside the cascade (with room for the filter and
@@ -148,7 +164,8 @@ TW_FORCEINLINE bool shadow_cascade_lookup(const ShadowFrame& s, u32 i, Vec3 lp, 
     edge = std::max(std::fabs(u), std::fabs(v));
     if (!(edge < limit && z > 0.0f && z < 1.0f)) return false;
     const float o = c.offset * c.inv_half_extent;
-    vis = shadow_pcf(c, s.resolution, u + ln.x * o, v + ln.y * o, z - ln.z * c.offset * c.inv_range + c.bias);
+    vis = shadow_pcf<3>(c.depth, s.resolution, u + ln.x * o, v + ln.y * o,
+                        z - ln.z * c.offset * c.inv_range + c.bias);
     return true;
 }
 
@@ -173,6 +190,22 @@ float sun_visibility(const ShadowFrame& s, Vec3 pos, Vec3 n) {
         return vis;
     }
     return 1.0f;
+}
+
+// Lit fraction of a point light's cube map at light-relative position d, `dist` = |d| (receiver
+// normal n): offset along the normal and biased towards the light by amounts that grow with
+// distance (texel size does), then one bilinear 2x2 lookup on the face the point falls on.
+float point_visibility(const ShadowFrame& s, const float* depth, Vec3 d, float dist, Vec3 n) {
+    d += n * (s.point_offset * dist);
+    const u32 face = cube_face_of(d);
+    const CubeFace& cf = kCubeFaces[face];
+    const float w = dot(cf.f, d);
+    const float wb = w - s.point_bias * w;
+    if (!(wb > s.point_near)) return 1.0f;
+    const float inv = s.point_scale / w;
+    const usize face_texels = usize(s.point_resolution) * s.point_resolution;
+    return shadow_pcf<1>(depth + face * face_texels, s.point_resolution, dot(cf.s, d) * inv,
+                         dot(cf.u, d) * inv, s.point_near / wb);
 }
 
 const MaterialDesc kDefaultMaterials[] = {
@@ -359,7 +392,7 @@ void shade_tile(const ShadeFrame& f, const TriSetup* const* chunk_setups, const 
             }
             }
 
-            if (L.point_count) c += point_lights(L, pos, pl_normal, v, albedo, spec_k);
+            if (L.point_count) c += point_lights(L, f.shadow, pos, pl_normal, v, albedo, spec_k);
 
             float fog;
             if (L.fog_height_falloff > 0.0f) {
