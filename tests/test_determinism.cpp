@@ -1,4 +1,5 @@
 #include "demo/demo_scene.hpp"
+#include "demo/jungle_scene.hpp"
 #include "demo/sanctuary_scene.hpp"
 #include "jobs/job_system.hpp"
 #include "render/image_io.hpp"
@@ -87,4 +88,26 @@ TW_TEST(msaa_determinism_across_thread_counts) {
         TW_EXPECT(h1 == h8);
         TW_EXPECT(h1 != render_hash(4, t, off, scene)); // edges are actually resolved
     }
+}
+
+TW_TEST(jungle_determinism_across_thread_counts) {
+    // Procedural materials (masonry, ground, leaf jitter), clouds and foliage shadow proxies, with
+    // 4x MSAA as the app runs it.
+    JungleScene scene;
+    Framebuffer a(320, 180, kMaxSamples), b(320, 180, kMaxSamples), c(320, 180, kMaxSamples);
+    const u64 h1 = render_hash(1, 7.25, a, scene);
+    const u64 h5 = render_hash(5, 7.25, b, scene);
+    const u64 h8 = render_hash(8, 7.25, c, scene);
+    TW_EXPECT(h1 == h5);
+    TW_EXPECT(h1 == h8);
+
+    std::unordered_set<u32> colors;
+    u32 covered = 0;
+    for (u32 y = 0; y < a.height(); ++y)
+        for (u32 x = 0; x < a.width(); ++x) {
+            colors.insert(a.color()[y * a.stride() + x]);
+            covered += a.visibility_at(x, y) != kNoTriangle;
+        }
+    TW_EXPECT(colors.size() > 4000);
+    TW_EXPECT(covered > a.width() * a.height() / 2);
 }

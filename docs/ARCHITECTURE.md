@@ -83,10 +83,18 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
    - `shade_tile` resolves each visible pixel once: perspective-correct attributes from the plane
      equations, then the triangle's `MaterialDesc` (from the scene's material table,
      `Lighting::materials`) picks a `ShadingModel`: metal, checker, terrain, animated water with sky
-     reflection, tiled stone, foliage, matte, crystal, emissive. Lighting is key + fill
-     Blinn-Phong, hemispheric ambient and up to 8 windowed point lights; fog is exponential or
-     analytic height fog with sun in-scattering,
-     ACES tonemap, 4096-entry sRGB LUT. Background pixels shade a procedural sky.
+     reflection, tiled stone, foliage, matte, crystal, emissive, mossy masonry, jungle ground.
+     Lighting is key + fill Blinn-Phong, hemispheric ambient (`Lighting::ambient_scale`) and up to
+     8 windowed point lights; fog is exponential or analytic height fog with sun in-scattering,
+     ACES tonemap, 4096-entry sRGB LUT. Background pixels shade a procedural sky, optionally with
+     drifting cumulus (`Lighting::cloud_cover`, also seen in water reflections).
+   - Procedural surface detail comes from integer-hashed value noise evaluated per shaded point
+     (no textures): masonry courses and per-block tone/tilt, moss, lichen and rain streaks
+     (`kMossyStone`); soil, grass, cliffs and a far forest roof (`kJungleGround`); leaf-colour
+     blotches, clump shading, a jittered shading normal and backlit translucency (`kFoliage` with
+     its params set). Patterns fade out with distance before they would alias, since MSAA does not
+     filter inside a triangle. These materials and the cloudy sky live in `TW_NOINLINE` functions
+     so they do not bloat `shade_point` for the others.
    - Shadows (`sun_visibility`) scale the key light's diffuse and specular terms. Pick the finest
      cascade that contains the point (with room for the filter), offset the receiver along its
      normal (`normal_offset` texels) and push it a little *away* from the light (`depth_bias`: the

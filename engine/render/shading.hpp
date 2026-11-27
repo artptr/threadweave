@@ -17,10 +17,23 @@ enum class ShadingModel : u32 {
                // animated waves (Lighting::time) reflecting the sky
     kStone,    // base, specular, marble veins; param[2] > 0 adds polar floor tiles around
                // (param[0], param[1]) with ring spacing param[2] and param[3] tiles in the first ring
-    kFoliage,  // base, specular; wrapped diffuse and low-frequency colour variation
+    kFoliage,  // base, specular; wrapped diffuse and low-frequency colour variation.
+               // param[0] > 0: sunlight shining through backlit leaves (translucency);
+               // param[1] > 0: blotches tinted towards rim_color by that much;
+               // param[2] > 0: leaf clumps of that strength (shading-normal jitter, and light/dark
+               // albedo when param[1] > 0 too)
     kMatte,    // base, specular
     kCrystal,  // base, specular, rim_color * rim; param[0] self-illumination
     kEmissive, // base * param[0] glow plus a white-hot core of strength param[1]; unlit
+
+    // base = stone, specular; masonry of param[0]-high courses of param[1]-long blocks (a paving
+    // grid on top faces), per-block tone and tilt, rain streaks, lichen; moss of colour rim_color
+    // over a fraction rim, thickest on ledges, in joints and below height param[2]; param[3]
+    // darkens with dirt/lichen blotches
+    kMossyStone,
+    // base tints soil/grass/rock; param[0] water level (wet banks up to 1 above it), param[1]
+    // radius from the origin beyond which ground reads as forest roof
+    kJungleGround,
 };
 
 struct MaterialDesc {
@@ -134,6 +147,12 @@ struct Lighting {
     float fog_height_falloff = 0.0f;
     float fog_base_height = 0.0f;
     float fog_sun_scatter = 0.0f; // tints fog towards key_color when looking at the sun
+    // > 0: procedural cumulus over this fraction of the sky, lit by the key light, drifting with
+    // `time`, and seen in water reflections. 0 keeps the clear gradient sky.
+    float cloud_cover = 0.0f;
+    // Scales the hemispheric ambient (sky_zenith over ground_ambient) without changing the sky:
+    // a saturated blue sky would otherwise flood every shadow with blue.
+    float ambient_scale = 1.0f;
     float exposure = 1.0f;
     float time = 0.0f;            // seconds; animates procedural materials (water)
 

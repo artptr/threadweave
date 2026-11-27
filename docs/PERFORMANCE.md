@@ -271,3 +271,46 @@ re-aliased the knot's rim light, snow lines on the ridges and the checker floor,
 edges follow triangle edges. Tolerances tight enough to keep the rim and snow (0.3%, ~0.6°)
 gave 1.08 evaluations/px and still merged the coplanar checker floor; limiting merges to small
 triangles (≤ 8 px) kept the floor but saved nothing (1.19). Exact per-triangle resolve stays.
+
+### 2026-11-27 — `jungle` scene; procedural masonry, ground and leaf shading; clouds
+
+New scene `jungle` (see README). Engine additions, all opt-in: `ShadingModel::kMossyStone` and
+`kJungleGround`, `kFoliage` params for blotches / clump shading / normal jitter / translucency,
+`Lighting::cloud_cover` and `Lighting::ambient_scale`. The new material code and the cloudy sky
+are out of line (`TW_NOINLINE`), so `shade_point` for the existing materials is barely touched.
+Sanctuary's last-frame hash is unchanged. Knot's differs in 3 of 921,600 pixels by one code value
+(distant fogged ground): `-ffp-contract=fast` fuses a different multiply-add in the shared fog
+tail of the now larger function. Hashes are compared within one build, so this is only rounding.
+
+`headless` preset, 150 frames after 20 warmup, 4x MSAA, back to back. Existing scenes, "before" =
+previous commit, frame ms:
+
+| scene     | threads | before | after  | shade cpu before → after |
+|-----------|--------:|-------:|-------:|-------------------------:|
+| knot      | 1       | 90.93  | 92.08  | 51.66 → 52.63            |
+| knot      | 8       | 13.98  | 13.85  | 55.63 → 55.58            |
+| knot      | 10      | 14.56  | 13.57  | 69.25 → 64.56            |
+| sanctuary | 1       | 172.54 | 172.95 | 102.47 → 103.33          |
+| sanctuary | 8       | 27.60  | 25.00  | 117.44 → 107.13          |
+| sanctuary | 10      | 25.07  | 24.20  | 129.18 → 127.05          |
+
+Single-thread within 1.3% (noise level here); multi-thread rows vary more between runs than that.
+
+Jungle (918k triangles submitted, ~250k rasterized, ~340k shadow setups):
+
+| threads | frame ms | xform | shadow | setup | raster+shade | rast cpu | shade cpu | shade/px | fps  |
+|--------:|---------:|------:|-------:|------:|-------------:|---------:|----------:|---------:|-----:|
+| 1       | 327.23   | 3.62  | 47.08  | 29.56 | 246.97       | 91.32    | 144.63    | 1.269    | 3.1  |
+| 4       | 87.93    | 1.55  | 14.66  | 8.51  | 63.20        | 94.23    | 146.40    | 1.269    | 11.4 |
+| 8       | 48.67    | 1.30  | 8.85   | 5.14  | 33.38        | 99.42    | 152.42    | 1.269    | 20.5 |
+| 10      | 46.19    | 1.38  | 8.35   | 4.89  | 31.57        | 115.24   | 177.72    | 1.269    | 21.6 |
+| 10, 1x  | 32.67    | 1.39  | 8.31   | 4.86  | 18.11        | 31.64    | 129.78    | 1.000    | 30.6 |
+
+About twice sanctuary's frame time. Raster CPU is 4× sanctuary's (3.6× the rasterized triangles,
+mostly small leaf masses, and their many edge pixels: 1.27 evaluations/px). Shading CPU +40%:
+leaves take six value-noise lookups per pixel (blotch, two clump octaves, three for the normal
+jitter), masonry four plus hashes. Transform and setup scale with the 0.9M submitted triangles,
+most of them foliage that is off-screen or under the canopy; per-cluster culling (ROADMAP) is the
+obvious next step. Shadow casting already goes through low-detail proxies: foliage masses at
+36 or 20 triangles each, the terrain at 120² cells sunk by one unit (151k fewer shadow-casting
+triangles than the 300² terrain).

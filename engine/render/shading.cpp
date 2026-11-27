@@ -62,9 +62,101 @@ TW_FORCEINLINE float pow64(float x) {
     return x;
 }
 
+// Integer lattice hash for the procedural noise below (portable: integer ops only).
+TW_FORCEINLINE u32 hash3i(i32 x, i32 y, i32 z) {
+    u32 h = u32(x) * 0x8DA6B343u ^ u32(y) * 0xD8163841u ^ u32(z) * 0xCB1AB31Fu;
+    h ^= h >> 13;
+    h *= 0x5BD1E995u;
+    h ^= h >> 15;
+    return h;
+}
+// [0, 1] from the low 24 bits.
+TW_FORCEINLINE float hash_unit(u32 h) {
+    return float(h & 0xFFFFFFu) * (1.0f / 16777215.0f);
+}
+
+// Smooth value noise in [0, 1].
+TW_FORCEINLINE float value_noise2(float x, float y) {
+    const float fx = std::floor(x), fy = std::floor(y);
+    const i32 ix = i32(fx), iy = i32(fy);
+    float tx = x - fx, ty = y - fy;
+    tx = tx * tx * (3.0f - 2.0f * tx);
+    ty = ty * ty * (3.0f - 2.0f * ty);
+    const float a = hash_unit(hash3i(ix, iy, 0)), b = hash_unit(hash3i(ix + 1, iy, 0));
+    const float c = hash_unit(hash3i(ix, iy + 1, 0)), d = hash_unit(hash3i(ix + 1, iy + 1, 0));
+    const float ab = a + (b - a) * tx, cd = c + (d - c) * tx;
+    return ab + (cd - ab) * ty;
+}
+
+TW_FORCEINLINE float value_noise3(Vec3 p) {
+    const float fx = std::floor(p.x), fy = std::floor(p.y), fz = std::floor(p.z);
+    const i32 ix = i32(fx), iy = i32(fy), iz = i32(fz);
+    float tx = p.x - fx, ty = p.y - fy, tz = p.z - fz;
+    tx = tx * tx * (3.0f - 2.0f * tx);
+    ty = ty * ty * (3.0f - 2.0f * ty);
+    tz = tz * tz * (3.0f - 2.0f * tz);
+    float v[2];
+    for (i32 k = 0; k < 2; ++k) {
+        const float a = hash_unit(hash3i(ix, iy, iz + k)), b = hash_unit(hash3i(ix + 1, iy, iz + k));
+        const float c = hash_unit(hash3i(ix, iy + 1, iz + k)), d = hash_unit(hash3i(ix + 1, iy + 1, iz + k));
+        const float ab = a + (b - a) * tx, cd = c + (d - c) * tx;
+        v[k] = ab + (cd - ab) * ty;
+    }
+    return v[0] + (v[1] - v[0]) * tz;
+}
+
+// Four octaves of 2D value noise, [0, 1].
+TW_FORCEINLINE float fbm2(float x, float y) {
+    float sum = 0.0f, amp = 0.5f;
+    for (int o = 0; o < 4; ++o) {
+        sum += amp * value_noise2(x, y);
+        const float rx = 1.6f * x + 1.2f * y, ry = -1.2f * x + 1.6f * y;
+        x = rx + 17.0f;
+        y = ry;
+        amp *= 0.5f;
+    }
+    return sum * (1.0f / 0.9375f);
+}
+
+// Cumulus layer for sky direction `dir` (dir.y > 0): returns the lit cloud colour and its
+// coverage in `alpha`. The layer is a plane above the camera, so clouds shrink and thin towards
+// the horizon, where they also fade into the haze.
+Vec3 clouds(const Lighting& L, Vec3 dir, Vec3 key_dir, float sun_glow, float& alpha) {
+    const float inv = 1.0f / (dir.y + 0.05f);
+    const float drift = L.time * 0.006f;
+    const float px = dir.x * inv * 1.4f + drift, pz = dir.z * inv * 1.4f + 0.4f * drift;
+    const float d = fbm2(px, pz);
+    const float thr = 1.0f - L.cloud_cover;
+    alpha = smoothstep(thr - 0.06f, thr + 0.22f, d) * smoothstep(0.0f, 0.16f, dir.y);
+    if (alpha <= 0.0f) return {};
+    // Self-shadowing: density a little way towards the sun. Thinner there -> this side is lit.
+    const float d_sun = fbm2(px + key_dir.x * 0.22f, pz + key_dir.z * 0.22f);
+    const float lit = clamp01(0.62f + (d - d_sun) * 4.0f - (d - thr) * 0.9f);
+    const Vec3 shade = L.sky_zenith * 0.55f + L.sky_horizon * 0.45f;
+    const Vec3 bright = L.key_color * 0.55f + L.sky_zenith * 0.35f + Vec3{0.12f, 0.12f, 0.12f};
+    Vec3 cc = lerp(shade, bright, lit);
+    cc += L.key_color * (sun_glow * 0.6f * (1.0f - alpha)); // silver lining on thin edges near the sun
+    return lerp(L.sky_horizon, cc, smoothstep(0.02f, 0.3f, dir.y));
+}
+
+// Sky with Lighting::cloud_cover > 0, looking up (dir.y > 0).
+TW_NOINLINE Vec3 cloudy_sky(const Lighting& L, Vec3 dir, Vec3 key_dir) {
+    Vec3 c = lerp(L.sky_horizon, L.sky_zenith, std::sqrt(dir.y));
+    const float sun = max0(dot(dir, key_dir));
+    float glow = sun * sun;
+    glow *= glow;
+    glow *= glow;
+    float a;
+    const Vec3 cc = clouds(L, dir, key_dir, glow, a);
+    c = lerp(c, cc, a);
+    // Clouds hide the disc and dim the halo.
+    return c + L.key_color * ((1.0f - a) * (0.08f * glow + 2.0f * pow64(pow64(sun))) + a * 0.03f * glow);
+}
+
 Vec3 sky_color(const ShadeFrame& f, Vec3 dir, Vec3 key_dir) {
     const Lighting& L = f.lighting;
     const float up = dir.y;
+    if (L.cloud_cover > 0.0f && up > 0.0f) return cloudy_sky(L, dir, key_dir);
     Vec3 c = up > 0.0f ? lerp(L.sky_horizon, L.sky_zenith, std::sqrt(up)) : L.sky_horizon;
     const float sun = max0(dot(dir, key_dir));
     float glow = sun * sun;
@@ -227,13 +319,174 @@ namespace {
 // Per-tile constants of shade_point, hoisted out of the pixel loop (stores to the colour plane
 // could alias ShadeFrame fields, so the compiler cannot hoist them itself).
 struct PointConsts {
-    Vec3 key_dir, fill_dir; // normalized
-    float inv_w, inv_h;     // 2 / width, 2 / height: pixel -> NDC
+    Vec3 key_dir, fill_dir;   // normalized
+    Vec3 amb_ground, amb_sky; // hemispheric ambient, Lighting::ambient_scale applied
+    float inv_w, inv_h;       // 2 / width, 2 / height: pixel -> NDC
 };
 
 TW_FORCEINLINE PointConsts point_consts(const ShadeFrame& f) {
-    return {normalize(f.lighting.key_dir), normalize(f.lighting.fill_dir), 2.0f / float(f.width),
-            2.0f / float(f.height)};
+    const Lighting& L = f.lighting;
+    PointConsts pc;
+    pc.key_dir = normalize(L.key_dir);
+    pc.fill_dir = normalize(L.fill_dir);
+    pc.amb_ground = L.ground_ambient * L.ambient_scale;
+    pc.amb_sky = L.sky_zenith * L.ambient_scale;
+    pc.inv_w = 2.0f / float(f.width);
+    pc.inv_h = 2.0f / float(f.height);
+    return pc;
+}
+
+// What the out-of-line material functions below get from shade_point, and give back.
+struct Surface {
+    Vec3 pos, n, v;
+    float dist;
+    Vec3 key;     // key light colour after shadowing
+    Vec3 key_dir; // normalized
+    Vec3 ambient; // hemispheric ambient after AO
+    Vec3 fill;    // fill light after AO
+    Vec3 light;   // ambient + key * n.l + fill
+    float spec;   // key-light Blinn term for n
+    float ao;
+};
+struct Shaded {
+    Vec3 c;      // linear colour before point lights and fog
+    Vec3 albedo; // for point lights
+    Vec3 normal; // for point lights
+    float spec_k;
+};
+
+// The procedural materials are out of line: they are large, and keeping them out of
+// shade_point leaves the code of the other materials as it was.
+// kFoliage with any of param[0..2] set (see ShadingModel).
+TW_NOINLINE Shaded shade_leaves(const MaterialDesc& m, const PointConsts& pc, const Surface& s) {
+    const Vec3 pos = s.pos, n = s.n, v = s.v, key = s.key, key_dir = s.key_dir, fill = s.fill;
+    const float dist = s.dist, spec = s.spec, ao = s.ao;
+    const float var = std::sin(pos.x * 1.7f + pos.z * 1.3f) * std::sin(pos.z * 0.9f - pos.x * 0.4f);
+    Vec3 albedo = m.base * (0.8f + 0.4f * var);
+    if (m.param[1] > 0.0f) {
+        // Blotches of a second leaf colour, then leaf clumps: bright tufts and dark gaps
+        // between them, faded out before they would alias in the distance.
+        const float blotch = smoothstep(0.3f, 0.75f, value_noise3(pos * 0.23f));
+        albedo = lerp(albedo, m.rim_color * (0.8f + 0.4f * var), blotch * m.param[1]);
+        const float clump = value_noise3(pos * 1.7f) * 0.65f + value_noise3(pos * 4.1f) * 0.35f;
+        const float detail = m.param[2] * (1.0f - smoothstep(35.0f, 120.0f, dist));
+        albedo = albedo * (1.0f + detail * (0.55f + 0.8f * smoothstep(0.2f, 0.8f, clump) - 1.0f));
+    }
+    Vec3 nl = n;
+    Vec3 amb = s.ambient;
+    if (m.param[2] > 0.0f) {
+        // Leaves face every which way: jitter the shading normal per leaf clump so crowns
+        // break into lit and shaded tufts instead of shading like smooth spheres.
+        const float jitter = m.param[2] * (1.0f - smoothstep(40.0f, 130.0f, dist));
+        const Vec3 q = pos * 2.3f;
+        const Vec3 d{value_noise3(q) - 0.5f, value_noise3(q + Vec3{19.1f, 7.3f, 3.7f}) - 0.5f,
+                     value_noise3(q + Vec3{5.9f, 31.7f, 11.3f}) - 0.5f};
+        nl = normalize(n + d * (2.2f * jitter));
+        amb = lerp(pc.amb_ground, pc.amb_sky, nl.y * 0.5f + 0.5f) * ao;
+    }
+    const float ndl = dot(nl, key_dir);
+    const float wrap = max0((ndl + 0.4f) * (1.0f / 1.4f));
+    Vec3 c = albedo * (amb + key * wrap + fill) + key * (m.specular * spec);
+    if (m.param[0] > 0.0f) {
+        // Translucency: looking towards the sun, leaves around the terminator and silhouette
+        // glow with light passing through them. Shadowed through `key` like the diffuse term.
+        float toward = max0(-dot(v, key_dir));
+        toward *= toward;
+        toward *= toward;
+        const float edge = 1.0f - max0(dot(n, v));
+        const float band = smoothstep(-0.7f, -0.05f, ndl) * (1.0f - smoothstep(0.2f, 0.7f, ndl));
+        c += key * albedo * Vec3{1.1f, 1.25f, 0.6f} * (m.param[0] * toward * band * (0.35f + edge));
+    }
+    return {c, albedo, n, m.specular};
+}
+
+TW_NOINLINE Shaded shade_mossy_stone(const MaterialDesc& m, const Surface& s) {
+    const Vec3 pos = s.pos, n = s.n, key = s.key, key_dir = s.key_dir, ambient = s.ambient, fill = s.fill;
+    const float dist = s.dist, spec = s.spec;
+    // Masonry: courses of param[0] along y on walls (blocks of param[1] along the wall's
+    // horizontal axis, staggered per course), a paving grid along z and x on top faces.
+    const float ch = m.param[0], bl = m.param[1];
+    const float ax = std::fabs(n.x), ay = std::fabs(n.y), az = std::fabs(n.z);
+    const bool top = ay > 0.7f;
+    const i32 axis = top ? 2 : (ax > az ? 0 : 1);
+    const float hu = axis == 0 ? pos.z : pos.x;
+    const float hv = top ? pos.z : pos.y;
+    const float row = std::floor(hv / ch);
+    const i32 ri = i32(row);
+    const float uu = hu / bl + hash_unit(hash3i(ri, 911, axis));
+    const float col = std::floor(uu);
+    const float fu = uu - col, fv = hv / ch - row;
+    const float gap = std::min(std::min(fv, 1.0f - fv) * ch, std::min(fu, 1.0f - fu) * bl);
+    const float fade = 1.0f - smoothstep(25.0f, 85.0f, dist);
+    const float joint = (1.0f - smoothstep(0.02f, 0.06f + dist * 0.0012f, gap)) * fade;
+    const u32 bh = hash3i(ri, i32(col), axis + 7);
+    const u32 bh2 = hash3i(i32(bh & 0xFFFFu), ri, axis);
+    const float tone = 1.0f + (0.72f + 0.5f * hash_unit(bh) - 1.0f) * (0.4f + 0.6f * fade);
+
+    // Weathering: broad lichen/dirt blotches, rain streaks running down the walls.
+    const float big = value_noise3(pos * 0.17f);
+    const float dirt = smoothstep(0.35f, 0.85f, big) * m.param[3];
+    const float streak = top ? 0.0f : smoothstep(0.5f, 0.9f, value_noise2(hu * 1.9f, pos.y * 0.16f));
+    Vec3 stone = m.base * tone;
+    stone = lerp(stone, stone * Vec3{0.62f, 0.6f, 0.52f}, dirt);
+    stone = stone * (1.0f - 0.35f * streak) * (1.0f - 0.55f * joint);
+    // Warm or cool stone per block.
+    stone = stone * lerp(Vec3{1.05f, 0.98f, 0.9f}, Vec3{0.95f, 0.99f, 1.05f}, hash_unit(bh2));
+
+    // Moss: in joints, on ledges and low down, broken up by noise.
+    const float fine = value_noise3(pos * 1.3f);
+    float wet = 0.62f * value_noise3(pos * 0.45f + Vec3{3.1f, 0.0f, 5.7f}) + 0.38f * fine;
+    wet += 0.15f * smoothstep(0.6f, 0.95f, n.y) - 0.3f * smoothstep(-0.3f, -0.8f, n.y);
+    wet += 0.12f * (1.0f - smoothstep(m.param[2], m.param[2] + 5.0f, pos.y)) + 0.15f * joint;
+    const float thr = 1.0f - m.rim;
+    const float moss = smoothstep(thr - 0.07f, thr + 0.07f, wet);
+    const Vec3 moss_col = m.rim_color * (0.6f + 0.8f * fine);
+    const Vec3 albedo = lerp(stone, moss_col, moss);
+
+    // Each block sits a little crooked: tilt the shading normal per block.
+    const float tilt = 0.14f * fade * (1.0f - moss);
+    const Vec3 jitter{hash_unit(bh >> 3) - 0.5f, hash_unit(bh2 >> 5) - 0.5f, hash_unit(bh2 >> 9) - 0.5f};
+    const Vec3 ns = normalize(n + jitter * tilt);
+    const float ndl_s = max0(dot(ns, key_dir));
+    const float spec_k = m.specular * (1.0f - moss) * (1.0f - joint);
+    const Vec3 c = albedo * (ambient * (1.0f - 0.3f * joint) + key * ndl_s + fill) + key * (spec_k * spec);
+    return {c, albedo, ns, spec_k};
+}
+
+TW_NOINLINE Shaded shade_jungle_ground(const MaterialDesc& m, const Surface& s) {
+    const Vec3 pos = s.pos, n = s.n;
+    const float dist = s.dist;
+    const float slope_rock = 1.0f - smoothstep(0.28f, 0.5f, n.y + 0.12f * (value_noise3(pos * 0.21f) - 0.5f));
+    const float n1 = value_noise3(pos * 0.11f);
+    const float fade = 1.0f - smoothstep(30.0f, 110.0f, dist);
+    const float n2 = 0.5f + (value_noise3(pos * 0.9f) - 0.5f) * fade;
+    const float n3 = 0.5f + (value_noise3(pos * 3.1f) - 0.5f) * fade; // tufts
+    const Vec3 grass = lerp(Vec3{0.05f, 0.14f, 0.02f}, Vec3{0.17f, 0.29f, 0.04f}, n2 * 0.6f + n3 * 0.4f);
+    const Vec3 soil = lerp(Vec3{0.30f, 0.15f, 0.06f}, Vec3{0.16f, 0.10f, 0.05f}, n3); // laterite, litter
+    Vec3 a = lerp(grass, soil, smoothstep(0.52f, 0.75f, n1 + 0.25f * n2));
+    // Limestone cliffs with dark rain streaks and moss on the ledges.
+    const float streak = smoothstep(0.45f, 0.85f, value_noise2(pos.x * 0.7f + pos.z * 0.7f, pos.y * 0.08f));
+    Vec3 rock = Vec3{0.46f, 0.44f, 0.40f} * (0.75f + 0.35f * n2) * (1.0f - 0.55f * streak);
+    rock = lerp(rock, Vec3{0.07f, 0.17f, 0.03f}, smoothstep(0.55f, 0.8f, n2 + 0.5f * (n.y - 0.15f)));
+    a = lerp(a, rock, slope_rock);
+    // Far away, flat ground stands for the forest roof: crowns of several greens.
+    const float r = std::sqrt(pos.x * pos.x + pos.z * pos.z);
+    // Steep but not sheer slopes are overgrown too (forest clinging to the karst).
+    const float far = smoothstep(m.param[1], m.param[1] + 12.0f, r);
+    const float canopy = std::max(far, 1.0f - smoothstep(0.55f, 0.8f, n.y)) * (1.0f - slope_rock);
+    if (canopy > 0.0f) {
+        const float crowns = value_noise3(pos * 0.32f);
+        const float hue = value_noise3(pos * 0.05f + Vec3{9.0f, 0.0f, 0.0f});
+        Vec3 leaf = lerp(Vec3{0.04f, 0.14f, 0.025f}, Vec3{0.12f, 0.28f, 0.04f}, hue);
+        leaf = leaf * (0.45f + 1.1f * smoothstep(0.2f, 0.8f, crowns));
+        a = lerp(a, leaf, canopy);
+    }
+    // Dark wet mud along the waterline.
+    const float wet = 1.0f - smoothstep(m.param[0] + 0.1f, m.param[0] + 1.2f, pos.y);
+    a = lerp(a, a * 0.4f + Vec3{0.05f, 0.04f, 0.02f}, wet);
+    const Vec3 albedo = a * m.base;
+    const float spec_k = m.specular * wet;
+    return {albedo * s.light + s.key * (spec_k * s.spec), albedo, n, spec_k};
 }
 
 TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chunk_setups,
@@ -280,7 +533,7 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     float ao = 1.0f;
     if (f.ao.ao && m.model != ShadingModel::kWater && m.model != ShadingModel::kEmissive)
         ao = ssao_at(f.ao, px, py, w);
-    const Vec3 ambient = lerp(L.ground_ambient, L.sky_zenith, n.y * 0.5f + 0.5f) * ao;
+    const Vec3 ambient = lerp(pc.amb_ground, pc.amb_sky, n.y * 0.5f + 0.5f) * ao;
     const Vec3 fill = L.fill_color * (n_dot_f * ao);
     const Vec3 light = ambient + key * n_dot_l + fill;
 
@@ -371,10 +624,28 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
         break;
     }
     case ShadingModel::kFoliage: {
+        if (m.param[0] > 0.0f || m.param[1] > 0.0f || m.param[2] > 0.0f) {
+            const Shaded r =
+                shade_leaves(m, pc, {pos, n, v, dist, key, key_dir, ambient, fill, light, spec, ao});
+            c = r.c;
+            albedo = r.albedo;
+            break;
+        }
         const float var = std::sin(pos.x * 1.7f + pos.z * 1.3f) * std::sin(pos.z * 0.9f - pos.x * 0.4f);
         albedo = m.base * (0.8f + 0.4f * var);
         const float wrap = max0((dot(n, key_dir) + 0.4f) * (1.0f / 1.4f));
         c = albedo * (ambient + key * wrap + fill) + key * (m.specular * spec);
+        break;
+    }
+    case ShadingModel::kMossyStone:
+    case ShadingModel::kJungleGround: {
+        const Surface surf{pos, n, v, dist, key, key_dir, ambient, fill, light, spec, ao};
+        const Shaded r =
+            m.model == ShadingModel::kMossyStone ? shade_mossy_stone(m, surf) : shade_jungle_ground(m, surf);
+        c = r.c;
+        albedo = r.albedo;
+        pl_normal = r.normal;
+        spec_k = r.spec_k;
         break;
     }
     case ShadingModel::kCrystal: {

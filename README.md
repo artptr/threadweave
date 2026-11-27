@@ -13,6 +13,13 @@ Demo scenes (`--scene NAME`):
   fog, with dynamic cascaded sun shadows, and each orb casts shadows from its own light, plus
   screen-space ambient occlusion and 4x MSAA. About 244k triangles, ~41 fps at 1280×720 on a
   10-core Apple Silicon laptop (~52 fps with `--msaa 1`).
+- `jungle`: a lost Maya-style city swallowed by rainforest on a humid morning. A nine-tier pyramid
+  with a red temple and roof comb rises over the canopy above an overgrown plaza with stelae,
+  flanked by smaller temples, a half-collapsed palace and a ball court; a turquoise river gorge, a
+  cenote, broadleaf, flowering, emergent and palm trees, vines, and limestone karst towers in the
+  haze, under drifting clouds, with scarlet macaws circling the temple. Masonry, moss, soil and
+  leaves are shaded procedurally (no textures). About 0.9M triangles, ~22 fps at 1280×720 on the
+  same laptop (~31 fps with `--msaa 1`).
 - `knot`: the milestone-1 scene, a 148k-triangle torus knot casting a shadow on a fogged checker
   ground, ~76 fps (~99 fps with `--msaa 1`).
   `tw_bench` uses it by default so numbers stay comparable (see [docs/PERFORMANCE.md](docs/PERFORMANCE.md)).

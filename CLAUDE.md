@@ -51,7 +51,8 @@ There is no human in the loop to look at a window. After any rendering change:
 - `engine/jobs` `JobSystem::parallel_for` fork-join pool (not reentrant, call from one thread)
 - `engine/math` `Vec3/Vec4/Mat4`, reverse-Z infinite perspective
 - `engine/render` framebuffer, mesh (SoA), raster (clip/setup/tile raster), shading, pipeline, PPM I/O
-- `engine/demo` demo scenes behind `Scene` / `make_scene` (`sanctuary` = app default, `knot` = bench default)
+- `engine/demo` demo scenes behind `Scene` / `make_scene` (`sanctuary` = app default, `knot` = bench default,
+  `jungle` = lost city in a rainforest); `procedural.hpp` has the construction-time noise and RNG
 - `app/` CLI + presenters (SDL3 window, headless PPM)
 - `tests/` tiny in-house harness (`TW_TEST`, `TW_EXPECT`), `bench/` `tw_bench`
 - `tools/check_portability.cmake` intrinsics/asm scanner

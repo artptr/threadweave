@@ -38,6 +38,10 @@ presenters, tests (fill rule, clipping, determinism), benchmark, CI.
 
 ## Milestone 4 — demo
 - [ ] Scene/timeline system, camera paths (`Scene` interface + `--scene` exist; no timeline yet)
-- [x] Larger scenes: `sanctuary` (procedural terrain, water, forest, ruins, point lights, ~244k triangles)
+- [x] Larger scenes: `sanctuary` (procedural terrain, water, forest, ruins, point lights, ~244k triangles),
+      `jungle` (lost city in a rainforest: procedural masonry and foliage materials, clouds, ~0.9M triangles)
+- [ ] `jungle` cost: per-cluster culling for the merged foliage (most of its 0.9M triangles are
+      off-screen or behind the canopy), cheaper leaf shading (6 noise lookups per pixel), shadow
+      proxies for palm fronds
 - [ ] Instanced geometry without merging (per-instance transform of shared meshes in one pass)
 - [ ] Dynamic resolution to hold a frame-time target
