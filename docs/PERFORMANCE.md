@@ -893,3 +893,24 @@ preset, before/after interleaved, median of 3 runs (frame / raster cpu, ms):
 Castle: raster cpu −43%, frame −3.0% at 1 thread and −2.8% at 8. The other scenes do not use the
 bounds and are within run-to-run noise (knot at 1 thread: 77.96 → 77.93 ms; its 8-thread "after"
 median includes one slower run, 11.59 ms).
+
+### 2026-11-29 — `castle` shadow pass: where the time goes (nothing changed)
+
+Castle renders 100 shadow maps per frame (4 sun cascades, 6 cube faces for each of 16 torches;
+2560 shadow tiles): ~34 ms at 1 thread, ~5.5 ms at 8. Setup 17.7 ms (sun cascades 5.6 ms; point
+lights 11.9 ms, of which `clip_and_setup_depth` 3.4 ms and the rest plain per-triangle geometry:
+gathering and boxing 156k caster triangles, facing and face tests for 153k in-radius light
+pairs, face coordinates for 99k faces; storing and binning 1.3 ms), raster 16.8 ms. Measured by
+switching parts off and with temporary counters. Tried and dropped, both bit-identical:
+
+- Depth bounds (`Lighting::depth_bounds`, which castle enables) in the shadow raster through a
+  bounded depth-only entry point: shadow pass 34.5 → 34.8 ms at 1 thread, level at 8. Casters are
+  small at cube-map resolution and are not drawn front to back from a torch, so few blocks are
+  rejected.
+- Per-instance light masks: each torch tested once against an instance's world bounding box
+  (gathered in the transform pass) instead of 2.5M triangle-torch radius tests per frame (94% of
+  which fail): shadow pass −0.5%, transform +0.34 ms. The per-triangle radius tests are cheap.
+
+Not done: ~490 of the 2560 shadow tiles are empty each frame but still cleared (~1 ms at 1
+thread, 0.4% of the frame). Skipping the clear of a tile that was already empty last frame would
+keep the output identical, but adds per-tile state carried across frames for little gain.
