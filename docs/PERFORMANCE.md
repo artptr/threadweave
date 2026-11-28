@@ -811,3 +811,34 @@ would gain nothing. `vecreport`: the sample-position and occlusion loops are vec
 4; the gather loop and the blur's weighted sum are scalar (the blur's sum keeps its order to stay
 exact). What is left is vectorized arithmetic. Faster variants change pixels (8 samples instead
 of 12, a separable blur, quarter-resolution AO) for at most ~1–1.5% of tree's frame each.
+
+### 2026-11-28 — `jungle` raster: hierarchical depth bounds (tried and dropped)
+
+Jungle's raster cpu at 1 thread is ~64 ms, 45 ms of it in the 8×8 block kernel (measured by
+skipping the kernel). Per frame it makes 230k triangle-tile calls (5% on the small path) and 2.35M
+kernel runs (per block and sample): 64% of them write nothing, and 43% are runs where the
+triangle's nearest depth over the block is behind the farthest depth already stored there
+(foliage behind foliage).
+
+So the raster kept, per tile and sample, a lower bound on the stored depth (0 when cleared; depth
+only ever rises, so a stale bound stays valid) and skipped a kernel run when the triangle's depth
+plane over the run's rows, evaluated at the four corners and raised by a relative 2^-19 (more
+than any multiply-add fusion difference from the kernel's own evaluation), was at or behind it:
+such a run passes no sample under the GREATER test. Every variant kept all 25 headless hashes.
+Raster cpu at 1 thread against the current code:
+
+| variant                                                         | jungle | castle | tree   | knot  |
+|-----------------------------------------------------------------|-------:|-------:|-------:|------:|
+| a bound per block row, recomputed after each run (float min)     | +24%   |        |        |       |
+| the same, integer min over the bits (vectorizes)                 | +6%    |        |        |       |
+| per row, raised to the minimum the kernel tracked as it wrote    | +9%    |        |        |       |
+| one bound per block, 64-wide integer min after each run          | −4%    | −41%   | +12%   | +4%   |
+| per block, refreshed only after runs of ≥ 4 / 8 rows             | −4% / −3% |      | +9% / +8% | +4% / +9% |
+| per block, only for triangles covering ≥ 64 pixels of the tile   | ±0%    | −30%   | +5%    | +5%   |
+
+The per-row bounds rejected 49% of jungle's runs, yet keeping them cost as much as the kernel work
+they saved: the kernel is already vectorized and limited to the triangle's rows. The last variant
+slows tree and knot although their small triangles skip the bounds entirely, so the cost is also
+in the larger raster function itself. Only castle (walls behind walls) gains clearly, and raster
+is ~6% of its frame (frame −3%); worth revisiting only as an opt-in that leaves the shared kernel
+path untouched.
