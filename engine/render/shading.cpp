@@ -2,6 +2,7 @@
 
 #include "core/assert.hpp"
 #include "math/hash.hpp"
+#include "render/bloom.hpp"
 #include "render/framebuffer.hpp"
 #include "render/shafts.hpp"
 #include "render/ssao.hpp"
@@ -54,6 +55,19 @@ TW_FORCEINLINE Vec3 tonemap3(Vec3 c, float exposure) {
 TW_FORCEINLINE u32 quantize(Vec3 t, const u8* lut) {
     auto q = [&](float v) { return u32(lut[static_cast<int>(v * float(kSrgbLutSize - 1) + 0.5f)]); };
     return pack_rgb(q(t.x), q(t.y), q(t.z));
+}
+
+// Inverse of tonemap() on [0, 1]: the linear value whose tonemap is y. y (2.43 x^2 + 0.59 x + 0.14)
+// = 2.51 x^2 + 0.03 x is a quadratic in x with one non-negative root for 0 <= y < 2.51 / 2.43;
+// tonemap reaches 1 (clamped) at x ~ 7.24, which y = 1 maps back to.
+TW_FORCEINLINE float inverse_tonemap(float y) {
+    const float a = 2.43f * y - 2.51f; // < 0
+    const float b = 0.59f * y - 0.03f;
+    const float c = 0.14f * y;
+    return std::max(0.0f, (-b - std::sqrt(b * b - 4.0f * a * c)) / (2.0f * a));
+}
+TW_FORCEINLINE Vec3 inverse_tonemap3(Vec3 t) {
+    return {inverse_tonemap(t.x), inverse_tonemap(t.y), inverse_tonemap(t.z)};
 }
 
 // x^64 by repeated squaring: exact, portable and far cheaper than std::pow.
@@ -1450,9 +1464,9 @@ TW_FORCEINLINE bool same_surface(const ShadeFrame& f, const TriSetup& a, const T
 // both coverages. In the tree scene's grass, leaves and ground that saves ~15% of all evaluations;
 // silhouettes, crossings and material boundaries there stay supersampled.
 // Returns the colour and adds the number of shading evaluations to `shaded`.
-TW_NOINLINE u32 resolve_edge_pixel(const ShadeFrame& f, const TriSetup* const* chunk_setups,
-                                   const PointConsts& pc, const u32 (&ids)[kMaxSamples], i32 px, i32 py,
-                                   const Vec3* shaft, const u8* lut, u32& shaded) {
+TW_NOINLINE Vec3 resolve_edge_pixel(const ShadeFrame& f, const TriSetup* const* chunk_setups,
+                                    const PointConsts& pc, const u32 (&ids)[kMaxSamples], i32 px, i32 py,
+                                    const Vec3* shaft, u32& shaded) {
     const SampleGroups<kMaxSamples> g = group_samples<kMaxSamples>(ids);
     u32 cover[kMaxSamples]; // samples of group k and of the groups merged into it (0: merged away)
     for (u32 k = 0; k < g.count; ++k) cover[k] = g.mask[k];
@@ -1480,7 +1494,7 @@ TW_NOINLINE u32 resolve_edge_pixel(const ShadeFrame& f, const TriSetup* const* c
         acc += tonemap3(c, exposure) * float(std::popcount(cover[k]));
         ++shaded;
     }
-    return quantize(acc * (1.0f / float(kMaxSamples)), lut);
+    return acc * (1.0f / float(kMaxSamples)); // tonemapped: quantize, or invert for the HDR planes
 }
 
 // Pixel with transparent fragments (any sample count). Shades the opaque surfaces of its samples
@@ -1489,10 +1503,10 @@ TW_NOINLINE u32 resolve_edge_pixel(const ShadeFrame& f, const TriSetup* const* c
 // tonemaps it and averages the samples. Samples that see the same opaque surface through the same
 // fragments composite once. Adds the number of shading evaluations to `shaded`.
 template <u32 kSamples>
-TW_NOINLINE u32 resolve_transparent_pixel(const ShadeFrame& f, const TriSetup* const* chunk_setups,
-                                          const PointConsts& pc, const u32 (&ids)[kMaxSamples],
-                                          const FragmentTile& ft, usize li, i32 px, i32 py, const Vec3* shaft,
-                                          const u8* lut, u32& shaded) {
+TW_NOINLINE Vec3 resolve_transparent_pixel(const ShadeFrame& f, const TriSetup* const* chunk_setups,
+                                           const PointConsts& pc, const u32 (&ids)[kMaxSamples],
+                                           const FragmentTile& ft, usize li, i32 px, i32 py,
+                                           const Vec3* shaft, u32& shaded) {
     // Opaque surfaces, grouped by triangle as in resolve_edge_pixel.
     const SampleGroups<kSamples> g = group_samples<kSamples>(ids);
     Vec3 opaque[kSamples];
@@ -1539,7 +1553,7 @@ TW_NOINLINE u32 resolve_transparent_pixel(const ShadeFrame& f, const TriSetup* c
         }
         acc += mapped[s];
     }
-    return quantize(acc * (1.0f / float(kSamples)), lut);
+    return acc * (1.0f / float(kSamples)); // tonemapped, as resolve_edge_pixel
 }
 
 // Point lights that can reach a surface (lit) or a view ray (scatter) in the tile at (x0, y0), as
@@ -1618,11 +1632,13 @@ void tile_lights(const ShadeFrame& f, const float* const* tile_depth, u32 sample
     }
 }
 
-// kShafts: add Lighting::shafts per pixel (its own instantiation: the plain loop is unchanged).
-template <u32 kSamples, bool kShafts>
+// kShafts: add Lighting::shafts per pixel. kHdr: write the full-precision planes instead of sRGB.
+// Each its own instantiation, so the plain loop is unchanged.
+template <u32 kSamples, bool kShafts, bool kHdr>
 u32 shade_tile_impl(const ShadeFrame& f, const TriSetup* const* chunk_setups,
                     const u32* const* tile_visibility, const float* const* tile_depth,
-                    const FragmentTile* fragments, u32* color, u32 stride, i32 tile_x0, i32 tile_y0) {
+                    const FragmentTile* fragments, u32* color, float* const* hdr, u32 stride, i32 tile_x0,
+                    i32 tile_y0) {
     const u8* lut = srgb_lut().data();
     const float exposure = f.lighting.exposure;
     PointConsts pc = point_consts(f);
@@ -1635,6 +1651,15 @@ u32 shade_tile_impl(const ShadeFrame& f, const TriSetup* const* chunk_setups,
 
     for (i32 py = tile_y0; py < y_end; ++py) {
         u32* out_row = color + usize(py) * stride;
+        float* hdr_row[3] = {};
+        if constexpr (kHdr)
+            for (int c = 0; c < 3; ++c) hdr_row[c] = hdr[c] + usize(py) * stride;
+        // Linear colour (times exposure) into the HDR planes.
+        auto store = [&](i32 x, Vec3 v) {
+            hdr_row[0][x] = v.x;
+            hdr_row[1][x] = v.y;
+            hdr_row[2][x] = v.z;
+        };
         for (i32 px = tile_x0; px < x_end; ++px) {
             const usize li = tile_local_index(u32(px - tile_x0), u32(py - tile_y0));
             u32 ids[kMaxSamples];
@@ -1650,14 +1675,24 @@ u32 shade_tile_impl(const ShadeFrame& f, const TriSetup* const* chunk_setups,
                 shaft = shafts_at(f.shafts, px, py, d > 0.0f ? f.near_z / d : kAoSky);
             }
             const Vec3* shaft_p = kShafts ? &shaft : nullptr;
+            // Multi-surface pixels resolve after the tonemap; the HDR planes get the linear colour
+            // that tonemaps to the resolved one.
             if (frag_count && frag_count[li]) {
-                out_row[px] = resolve_transparent_pixel<kSamples>(f, chunk_setups, pc, ids, *fragments, li,
-                                                                  px, py, shaft_p, lut, shaded);
+                const Vec3 t = resolve_transparent_pixel<kSamples>(f, chunk_setups, pc, ids, *fragments, li,
+                                                                   px, py, shaft_p, shaded);
+                if constexpr (kHdr)
+                    store(px, inverse_tonemap3(t));
+                else
+                    out_row[px] = quantize(t, lut);
                 continue;
             }
             if constexpr (kSamples > 1) {
                 if (!uniform) {
-                    out_row[px] = resolve_edge_pixel(f, chunk_setups, pc, ids, px, py, shaft_p, lut, shaded);
+                    const Vec3 t = resolve_edge_pixel(f, chunk_setups, pc, ids, px, py, shaft_p, shaded);
+                    if constexpr (kHdr)
+                        store(px, inverse_tonemap3(t));
+                    else
+                        out_row[px] = quantize(t, lut);
                     continue;
                 }
             }
@@ -1665,7 +1700,10 @@ u32 shade_tile_impl(const ShadeFrame& f, const TriSetup* const* chunk_setups,
             Vec3 c =
                 shade_point<false>(f, chunk_setups, pc, ids[0], float(px) + 0.5f, float(py) + 0.5f, px, py);
             if constexpr (kShafts) c += shaft;
-            out_row[px] = encode(c, exposure, lut);
+            if constexpr (kHdr)
+                store(px, c * exposure);
+            else
+                out_row[px] = encode(c, exposure, lut);
             ++shaded;
         }
     }
@@ -1676,15 +1714,60 @@ u32 shade_tile_impl(const ShadeFrame& f, const TriSetup* const* chunk_setups,
 
 u32 shade_tile(const ShadeFrame& f, const TriSetup* const* chunk_setups, const u32* const* tile_visibility,
                const float* const* tile_depth, u32 samples, const FragmentTile* fragments, u32* color,
-               u32 stride, i32 tile_x0, i32 tile_y0) {
+               float* const* hdr, u32 stride, i32 tile_x0, i32 tile_y0) {
     TW_ASSERT(samples == 1 || samples == kMaxSamples);
     const bool shafts = f.shafts.rgb[0] != nullptr;
-    auto run = [&]<u32 kSamples, bool kShafts>() {
-        return shade_tile_impl<kSamples, kShafts>(f, chunk_setups, tile_visibility, tile_depth, fragments,
-                                                  color, stride, tile_x0, tile_y0);
+    auto run = [&]<u32 kSamples, bool kShafts, bool kHdr>() {
+        return shade_tile_impl<kSamples, kShafts, kHdr>(f, chunk_setups, tile_visibility, tile_depth,
+                                                        fragments, color, hdr, stride, tile_x0, tile_y0);
     };
-    if (samples == 1) return shafts ? run.operator()<1, true>() : run.operator()<1, false>();
-    return shafts ? run.operator()<kMaxSamples, true>() : run.operator()<kMaxSamples, false>();
+    auto with_hdr = [&]<u32 kSamples, bool kShafts>() {
+        return hdr ? run.operator()<kSamples, kShafts, true>() : run.operator()<kSamples, kShafts, false>();
+    };
+    if (samples == 1) return shafts ? with_hdr.operator()<1, true>() : with_hdr.operator()<1, false>();
+    return shafts ? with_hdr.operator()<kMaxSamples, true>() : with_hdr.operator()<kMaxSamples, false>();
+}
+
+void compose_rows(const float* const hdr[3], const BloomView& bloom, u32* color, u32 stride, u32 width,
+                  u32 y0, u32 y1) {
+    const u8* lut = srgb_lut().data();
+    // Pixels in chunks: bloom expanded to full resolution, then tonemapped (both vectorize), then
+    // the sRGB table lookup.
+    constexpr u32 kChunk = 256;
+    alignas(64) float v[3][kMaxBloomWidth]; // bloom row, interpolated vertically
+    alignas(64) float add[3][kChunk + 2];   // ... and horizontally, for one chunk (whole pairs)
+    alignas(64) float t[3][kChunk];         // tonemapped
+    const bool with_bloom = bloom.rgb[0] != nullptr;
+    const float scale = bloom.scale;
+    const i32 last_by = i32(bloom.height) - 1;
+    for (u32 y = y0; y < y1; ++y) {
+        const usize row = usize(y) * stride;
+        if (with_bloom) {
+            // Pixel centre y + 0.5 is half-resolution y / 2 - 0.25 in texel-centre coordinates.
+            const float sy = 0.5f * float(y) - 0.25f;
+            const float fly = std::floor(sy), fy = sy - fly;
+            const usize b0 = usize(std::clamp(i32(fly), 0, last_by)) * bloom.stride;
+            const usize b1 = usize(std::clamp(i32(fly) + 1, 0, last_by)) * bloom.stride;
+            for (int c = 0; c < 3; ++c)
+                lerp_rows(bloom.rgb[c] + b0, bloom.rgb[c] + b1, fy, bloom.width, v[c]);
+        }
+        for (u32 xa = 0; xa < width; xa += kChunk) {
+            const u32 n = std::min(kChunk, width - xa);
+            for (int c = 0; c < 3; ++c) {
+                const float* TW_RESTRICT h = hdr[c] + row + xa;
+                float* TW_RESTRICT tc = t[c];
+                if (with_bloom) {
+                    expand_pairs(v[c], bloom.width, xa / 2, (xa + n + 1) / 2, add[c]);
+                    const float* TW_RESTRICT a = add[c];
+                    for (u32 i = 0; i < n; ++i) tc[i] = tonemap(h[i] + scale * a[i]);
+                } else {
+                    for (u32 i = 0; i < n; ++i) tc[i] = tonemap(h[i]);
+                }
+            }
+            u32* TW_RESTRICT out = color + row + xa;
+            for (u32 i = 0; i < n; ++i) out[i] = quantize({t[0][i], t[1][i], t[2][i]}, lut);
+        }
+    }
 }
 
 Vec3 shadow_transmittance(const MaterialDesc& m, Vec3 pos, Vec3 n, Vec3 key_dir, float footprint) {

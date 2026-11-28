@@ -154,9 +154,15 @@ void Pipeline::render(std::span<const MeshInstance> instances, const Camera& cam
     shade.width = fb.width();
     shade.height = fb.height();
 
+    if (lighting.bloom.intensity > 0.0f) fb.enable_hdr();
     sw.reset();
     raster_and_shade(fb, shade);
     stats_.raster_ms = sw.elapsed_ms();
+    if (fb.hdr_enabled()) {
+        sw.reset();
+        post_process(fb, lighting);
+        stats_.post_ms = sw.elapsed_ms();
+    }
     stats_.total_ms = total.elapsed_ms();
 }
 
@@ -795,6 +801,10 @@ void Pipeline::raster_and_shade(Framebuffer& fb, ShadeFrame& shade) {
     u32* tile_shaded = tile_shaded_.data();
     u32* tile_fragments = tile_fragments_.data();
     const bool depth_bounds = shade.lighting.depth_bounds;
+    float* hdr[3] = {};
+    if (fb.hdr_enabled())
+        for (u32 c = 0; c < 3; ++c) hdr[c] = fb.hdr(c);
+    float* const* hdr_planes = fb.hdr_enabled() ? hdr : nullptr;
 
     auto raster_tile = [&](u32 tile) {
         const i32 x0 = i32(tile % tiles_x * kTileSize);
@@ -857,7 +867,7 @@ void Pipeline::raster_and_shade(Framebuffer& fb, ShadeFrame& shade) {
         Stopwatch sw;
         tile_shaded[tile] =
             shade_tile(shade, chunk_ptrs_.data(), vis, depth, samples, slot != kNoSlot ? &ft : nullptr, color,
-                       stride, i32(tile % tiles_x * kTileSize), i32(tile / tiles_x * kTileSize));
+                       hdr_planes, stride, i32(tile % tiles_x * kTileSize), i32(tile / tiles_x * kTileSize));
         tile_cpu_ms[usize(tile) * kTileTimes + 1] = sw.elapsed_ms();
     };
 
@@ -978,6 +988,18 @@ void Pipeline::raster_and_shade(Framebuffer& fb, ShadeFrame& shade) {
         stats_.shaded_points += tile_shaded[t];
         stats_.fragments += tile_fragments[t];
     }
+}
+
+void Pipeline::post_process(Framebuffer& fb, const Lighting& lighting) {
+    const float* hdr[3] = {fb.hdr(0), fb.hdr(1), fb.hdr(2)};
+    BloomView bloom;
+    if (lighting.bloom.intensity > 0.0f)
+        bloom = bloom_.run(jobs_, lighting.bloom, hdr, fb.stride(), fb.width(), fb.height());
+    // Tonemap and sRGB, rows in bands of 8 (each row written by one job).
+    const u32 height = fb.height();
+    jobs_.parallel_for(height, 8, [&](u32, u32 begin, u32 end) {
+        compose_rows(hdr, bloom, fb.color(), fb.stride(), fb.width(), begin, end);
+    });
 }
 
 } // namespace tw

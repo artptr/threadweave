@@ -247,6 +247,10 @@ SanctuaryScene::SanctuaryScene()
     lighting_.shadow.splits[2] = 70.0f;
     lighting_.shadow.splits[3] = 160.0f; // mountain ring
     // Contact shading at column bases, altar steps, under the lintels, between trees and crystals.
+    // The orbs and the sun's glints on the water glow; sunlit stone stays below the threshold.
+    lighting_.bloom.intensity = 0.5f;
+    lighting_.bloom.threshold = 1.5f;
+    lighting_.bloom.knee = 1.0f;
     lighting_.ao.radius = 1.5f;
     lighting_.ao.intensity = 4.0f;
 

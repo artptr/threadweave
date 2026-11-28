@@ -21,6 +21,8 @@
                                                     with 4x MSAA: 3 rasters 4 sample planes, 3b resolves (3d)
                                                     transparency: 3 then rasters fragment lists, 3b composites (3e)
                                                     light shafts: 3 raster ║ march ║ blur ║ 3b shade (3f)
+                                                    full-precision colour: 3b writes Framebuffer.hdr, then
+ 4 post (bloom ║ … ║ compose: tonemap + sRGB) ─► Framebuffer.color                (4)
 ```
 
 1. **Transform** (`Pipeline::transform`): `parallel_for` over vertices of each instance. Inputs and
@@ -318,6 +320,32 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      undimmed by the glass (they are only known up to the opaque surface). The tile loop has an
      instantiation with and one without shafts, so scenes without them shade exactly as before.
 
+4. **Full-precision colour and bloom** (`Framebuffer::enable_hdr`, `Lighting::bloom`,
+   `render/bloom.*`, `compose_rows`). Off by default; a frame with bloom turns the planes on.
+   - **Colour planes**: three float planes (r, g, b), linear rows like the colour plane, holding
+     scene colour times exposure: what the tonemap takes. The shading tile loop has an
+     instantiation that stores there instead of tonemapping and quantizing. Interior pixels store
+     their linear colour. Pixels that resolve several surfaces (MSAA edges, transparent fragments)
+     keep resolving after the tonemap, as without the planes, and store the exact inverse of the
+     tonemap of the result: the Narkowicz ACES fit is a ratio of quadratics, so that is the root of
+     a quadratic (`inverse_tonemap`; tonemap reaches white at ~7.24). Antialiasing therefore looks
+     the same, and without bloom the composed image is within one sRGB step of the direct one
+     (exact on single-surface pixels).
+   - **Bloom** (`BloomChain::run`), each pass a `parallel_for` over the rows of the level it writes,
+     reading only planes earlier passes completed:
+     prefilter to half resolution (per pixel a soft-knee bright pass, `threshold` ± `knee`; per 2×2
+     block an average weighted by 1 / (1 + bright luminance), Karis's weighting, so a sub-pixel
+     glint cannot flicker the bloom); then each further level a 2×2 box of the one before
+     (`levels`, default 6, down to 1/64 resolution); every level blurred by a separable 5-tap
+     binomial; then from the smallest level up, each level += a bilinear upsample of the next.
+     Level 0 then holds every level's blur summed, each spreading twice as far as the one before.
+     The upsample is split into a vertical lerp of the source row and a fixed 0.25 / 0.75
+     expansion of pairs (`lerp_rows`, `expand_pairs`), so every loop of the chain vectorizes.
+   - **Compose** (`compose_rows`, bands of rows): the bloom sum, upsampled the same way and scaled
+     by `intensity / levels`, is added to the linear colour, which is tonemapped into a float
+     row (vectorized) and looked up in the sRGB table. Moving the tonemap out of the shading loop
+     into this vectorized pass saves more than the pass costs on castle and sanctuary.
+
 ## Threading model
 
 `JobSystem` is a fork-join pool: N-1 workers + the calling thread. `parallel_for` publishes a batch
@@ -340,6 +368,8 @@ and the caller blocks until all workers have left the batch. It is deliberately 
   casters touch (castle: 30–60 tiles, 2–4 MiB).
 - Light shafts: seven half-resolution planes (raw and filtered r, g, b, view depth), 1.4 MiB each at
   1280×720.
+- Full-precision colour: three float planes, 11.3 MiB at 1280×720. Bloom levels: r, g, b plus a
+  blur row buffer each, about 2 × 1/3 of that (level 0 is a quarter of the pixels).
 - SSAO planes (raw AO, filtered AO, view depth) are half resolution, linear rows of
   `stride / 2` floats, 1.4 MiB each at 1280×720.
 - Colour is linear (row `stride`) for presentation. Depth and visibility are **tiled block-linear**:

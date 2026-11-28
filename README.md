@@ -72,7 +72,9 @@ the tonemap. The result does not depend on submission order. Transparent casters
 sun instead of casting nothing: the shadow pass keeps, per cascade texel, the product of their
 transmittance, so stained glass throws coloured light. Light shafts ray-march the sun cascades
 along every view ray at half resolution, so shadowed air stays dark and beams show through
-windows and doorways; an optional box limits the dusty air to a room.
+windows and doorways; an optional box limits the dusty air to a room. Frames can keep
+full-precision colour; then flames, glowing orbs and the moon bloom (a bright pass and a chain of
+blurred half-resolution levels) before the tonemap.
 
 The output is bit-identical for any thread count. Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -99,8 +101,9 @@ ctest --preset headless
 
 App options: `--scene NAME`, `--headless`, `--frames N`, `--threads N`, `--size WxH`, `--out DIR`,
 `--save-every K`, `--start SECONDS` (headless: scene time of the first frame), `--no-shadows`,
-`--no-ao`, `--msaa 1|4` (default 4). `tw_bench` also takes
-`--scene` (default `knot`), `--shadows 0|1`, `--ao 0|1` (both default 1) and `--msaa 1|4` (default 4).
+`--no-ao`, `--no-bloom`, `--msaa 1|4` (default 4). `tw_bench` also takes
+`--scene` (default `knot`), `--shadows 0|1`, `--ao 0|1`, `--bloom 0|1` (all default 1) and
+`--msaa 1|4` (default 4).
 
 Other presets: `debug`, `relwithdebinfo`, `native` (adds `-march=native`, for local benchmarks only),
 `asan`, `tsan`, `vecreport` (prints auto-vectorization remarks).

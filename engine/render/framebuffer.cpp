@@ -23,6 +23,19 @@ void Framebuffer::resize(u32 width, u32 height, u32 samples) {
     sample_visibility_.resize(n * (samples - 1));
     sample_depth_.fill(0.0f);
     sample_visibility_.fill(kNoTriangle);
+    if (hdr_enabled_) {
+        hdr_enabled_ = false;
+        enable_hdr();
+    }
+}
+
+void Framebuffer::enable_hdr() {
+    if (hdr_enabled_) return;
+    hdr_enabled_ = true;
+    for (AlignedArray<float>& p : hdr_) {
+        p.resize(usize(stride_) * padded_h_);
+        p.fill(0.0f);
+    }
 }
 
 } // namespace tw

@@ -191,6 +191,19 @@ struct ShaftSettings {
     float outside = 1.0f;
 };
 
+// Bloom: light from very bright surfaces (flames, glowing orbs, the sun's glints) spreading over
+// what is around them, as it does in a lens and in the eye. Needs the full-precision colour
+// planes (Framebuffer::enable_hdr, turned on by the pipeline). Computed after shading from the
+// linear colour (times exposure): a soft-knee bright pass with fireflies damped, a chain of
+// half-resolution levels each blurred and summed back up (render/bloom.hpp), then added to the
+// colour before the tonemap.
+struct BloomSettings {
+    float intensity = 0.0f; // bloom light added per unit of bright-pass light; 0 disables bloom
+    float threshold = 1.0f; // linear colour (times exposure) where bloom starts; 1 is near white
+    float knee = 0.5f;      // soft transition below the threshold, in the same units
+    u32 levels = 6;         // blurred levels, each half the size of the one before (1..8)
+};
+
 // Cube map faces in the order +X, -X, +Y, -Y, +Z, -Z: right, up and forward axes, built like
 // look_at so faces turned towards the light are CCW in face NDC. Face NDC of a light-relative
 // point d: x = s.d / f.d, y = u.d / f.d (scaled by ShadowFrame::point_scale), depth near / f.d.
@@ -271,6 +284,7 @@ struct Lighting {
     ShadowSettings shadow;
     AoSettings ao;
     ShaftSettings shafts;
+    BloomSettings bloom;
 
     // Material table indexed by MeshInstance::material. Empty -> default_materials().
     // The scene owns the storage; it must outlive the render call.
@@ -349,6 +363,19 @@ struct ShaftView {
     u32 stride = 0, width = 0, height = 0;
 };
 
+// The summed bloom levels at half resolution, three linear planes (r, g, b), texel (hx, hy)
+// centred on full-resolution point (2 hx + 1, 2 hy + 1).
+struct BloomView {
+    const float* rgb[3] = {}; // nullptr: no bloom
+    u32 stride = 0, width = 0, height = 0;
+    float scale = 0.0f; // multiplies the stored sum (intensity / levels)
+};
+
+// Post pass for frames with full-precision colour: for rows [y0, y1) of the frame, adds bloom
+// (if any) to the linear colour, tonemaps it and writes 8-bit sRGB into `color` (row `stride`).
+void compose_rows(const float* const hdr[3], const BloomView& bloom, u32* color, u32 stride, u32 width,
+                  u32 y0, u32 y1);
+
 // Per-frame constants the deferred shading pass needs to reconstruct view rays and positions.
 struct ShadeFrame {
     Lighting lighting;                // materials resolved (never empty)
@@ -377,17 +404,21 @@ inline const TriSetup& tri_setup(const TriSetup* const* chunk_setups, u32 id) {
 // `tile_depth[s]` are the tile's block-linear visibility and depth of sample s < samples
 // (Framebuffer::tile_sample_visibility / tile_sample_depth); `color` is the linear colour plane.
 // Point lights are culled per tile first: a light whose sphere misses the tile's sub-frustum and
-// depth range is skipped for all its pixels (bit-identical to testing it per pixel). A pixel whose samples all see one triangle is shaded once at its centre;
-// otherwise once per distinct triangle (at the centroid of its samples), and the tonemapped
-// results are averaged by coverage. Returns the number of shading evaluations.
-// `fragments` (nullptr: none in this tile) holds the tile's transparent fragment lists. A pixel
+// depth range is skipped for all its pixels (bit-identical to testing it per pixel). A pixel whose samples
+// all see one triangle is shaded once at its centre; otherwise once per distinct triangle (at the centroid of
+// its samples), and the tonemapped results are averaged by coverage. Returns the number of shading
+// evaluations. `fragments` (nullptr: none in this tile) holds the tile's transparent fragment lists. A pixel
 // with fragments shades its opaque surfaces and each fragment once (at the centroid of the samples
 // it covers), composites per sample back to front in linear HDR (colour = emitted + transmittance
 // * behind), then tonemaps and averages the samples like an edge pixel. Fog and point-light halos
 // are accounted for exactly: a fragment adds the fog and halo in front of it only where it hides
 // the background. Pixels without fragments shade exactly as without transparency.
+// `hdr` (nullptr: off) are the Framebuffer's full-precision planes: then the pixels' linear
+// colour (times exposure; the inverse tonemap of the resolved colour for multi-surface pixels)
+// goes there instead of sRGB into `color`, for compose_rows to finish.
 u32 shade_tile(const ShadeFrame& frame, const TriSetup* const* chunk_setups,
                const u32* const* tile_visibility, const float* const* tile_depth, u32 samples,
-               const FragmentTile* fragments, u32* color, u32 stride, i32 tile_x0, i32 tile_y0);
+               const FragmentTile* fragments, u32* color, float* const* hdr, u32 stride, i32 tile_x0,
+               i32 tile_y0);
 
 } // namespace tw

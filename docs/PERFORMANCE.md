@@ -953,3 +953,34 @@ Follow-up, same day: castle's shafts confined to the hall (`ShaftSettings::volum
 Same benchmark, two runs: 1 thread 296.55, 291.75 → 299.47, 299.92 ms (shafts cpu 23.8, 23.5 →
 31.5, 31.6); 8 threads 43.95, 40.47 → 41.69, 42.94 ms (shafts 3.6, 3.3 → 4.4, 4.5 ms wall). The
 longer rays reach coarser cascades, so each step searches further; the box test per step is cheap.
+
+### 2026-11-29 — full-precision colour and bloom (`castle`, `sanctuary`)
+
+New: `Framebuffer::enable_hdr` (float r, g, b planes; shading stores linear colour there, MSAA
+edges and fragments store the inverse tonemap of their resolved colour) and `Lighting::bloom`
+(`render/bloom.*`: Karis-weighted bright pass, 6 half-resolution levels, 5-tap binomial blur per
+level, summed upsample; `compose_rows` adds it and tonemaps). On in castle (0.7, threshold 1.0)
+and sanctuary (0.5, threshold 1.5). `tw_bench --scene <s> --threads 1,8 --frames 60` (+20 warmup),
+1280×720, 4x MSAA, `headless`, two interleaved runs each, before → after:
+
+| scene     | threads | frame ms                        | post (wall) | shade cpu                       |
+|-----------|--------:|--------------------------------:|------------:|--------------------------------:|
+| castle    | 1       | 293.67, 294.10 → 288.44, 290.87 | 3.51, 3.55  | 214.60, 214.71 → 205.76, 207.28 |
+| castle    | 8       | 40.71, 40.93 → 40.96, 41.04     | 1.12, 1.17  | 226.87, 227.10 → 218.04, 218.48 |
+| sanctuary | 1       | 157.73, 157.98 → 155.68, 155.77 | 3.57, 3.57  | 99.15, 99.27 → 93.59, 93.65     |
+| sanctuary | 8       | 22.62, 22.58 → 23.01, 23.05     | 1.12, 1.12  | 103.72, 103.75 → 98.02, 98.08   |
+| knot      | 1       | 77.87, 77.84 → 78.05, 78.04     | (off)       | 46.18, 46.14 → 46.40, 46.39     |
+| knot      | 8       | 11.07, 11.04 → 11.10, 11.10     | (off)       | 48.18, 48.12 → 48.38, 48.46     |
+
+The post pass (bloom chain plus compose) costs ~3.5 ms of CPU, but shading no longer tonemaps and
+quantizes per pixel (−6 to −9 ms shade cpu): faster at 1 thread, +0.3–0.4 ms at 8, where the
+post pass's ~24 fork-joins over small levels scale worse (3.5 ms → 1.1 ms). Knot does not use it:
++0.2–0.3% (the tile loop's extra template dimension and the resolve functions returning the
+tonemapped colour to the caller), at the edge of run-to-run noise.
+
+First version: 11.1 ms post at 1 thread, 2.2 ms at 8. The prefilter's clamped columns, and
+upsample and compose's per-pixel floor, clamp and gather, kept their loops scalar. Now every loop
+of the chain vectorizes (`vecreport`: width 4): the prefilter walks whole pixel pairs and does a
+last column apart, the upsample is a vertical lerp of the source row plus a fixed-weight expansion
+of pairs (`expand_pairs`), and compose tonemaps a 256-pixel chunk into float rows before the sRGB
+table lookup.

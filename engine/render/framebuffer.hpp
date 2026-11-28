@@ -2,6 +2,7 @@
 
 #include "core/aligned_array.hpp"
 #include "core/types.hpp"
+#include "math/vec.hpp"
 
 namespace tw {
 
@@ -55,6 +56,12 @@ constexpr u32 tiled_row(u32 y, u32 tiles_x) {
 // SSAO read one representative sample per pixel), samples 1..3 live in extra planes of the same
 // tiled layout, [tile][sample - 1][kTilePixels]; see tile_sample_depth / tile_sample_visibility.
 //
+// hdr (optional, enable_hdr): full-precision linear colour, three float planes (r, g, b) in
+//             linear rows like color; what the tonemap takes (scene colour times
+//             Lighting::exposure). When enabled, shading writes it and a post pass (bloom, then
+//             tonemap and sRGB) fills color from it. MSAA edge pixels hold the inverse tonemap of
+//             their resolved colour, so the tonemap of hdr is the antialiased display colour.
+//
 // Tiles are stored contiguously in row-major tile order, kTilePixels elements each.
 class Framebuffer {
 public:
@@ -99,6 +106,17 @@ public:
     const float* depth() const { return depth_.data(); }         // whole plane, tile after tile
     const u32* visibility() const { return visibility_.data(); } // whole plane, tile after tile
 
+    // Full-precision colour planes (see above). Off until enabled; the pipeline enables them when a
+    // frame needs them (Lighting::bloom). Survives resize.
+    void enable_hdr();
+    bool hdr_enabled() const { return hdr_enabled_; }
+    float* hdr(u32 channel) { return hdr_[channel].data(); }
+    const float* hdr(u32 channel) const { return hdr_[channel].data(); }
+    Vec3 hdr_at(u32 x, u32 y) const {
+        const usize i = usize(y) * stride_ + x;
+        return {hdr_[0][i], hdr_[1][i], hdr_[2][i]};
+    }
+
     float depth_at(u32 x, u32 y) const { return depth_[tiled_index(x, y)]; }
     u32 visibility_at(u32 x, u32 y) const { return visibility_[tiled_index(x, y)]; }
 
@@ -113,6 +131,8 @@ private:
     AlignedArray<u32> visibility_;
     AlignedArray<float> sample_depth_;    // samples 1..samples_-1
     AlignedArray<u32> sample_visibility_; // samples 1..samples_-1
+    bool hdr_enabled_ = false;
+    AlignedArray<float> hdr_[3]; // r, g, b
 };
 
 inline constexpr u32 pack_rgb(u32 r, u32 g, u32 b) { return (r << 16) | (g << 8) | b; }

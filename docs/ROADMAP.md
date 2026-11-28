@@ -34,7 +34,11 @@ presenters, tests (fill rule, clipping, determinism), benchmark, CI.
 - [ ] SSAO cost: blur in two separable passes or share it with the upsample, vectorize the blur
       and the upsample in shading (−7 ms of the +15 ms single-thread cost on sanctuary is there)
 - [ ] Textures with mipmapping (trilinear, cache-friendly tiled/swizzled storage)
-- [ ] Bloom + filmic post chain, per-tile where possible
+- [x] Full-precision colour planes (`Framebuffer::enable_hdr`) and bloom (`Lighting::bloom`): a
+      Karis-weighted bright pass and a chain of blurred half-resolution levels, summed
+- [ ] More of the post chain on the colour planes: screen-space reflections, depth of field,
+      motion blur, vignette and grain; full-precision colour for every scene if the vectorized
+      tonemap keeps paying for itself
 - [x] Procedural bump mapping (`kMasonry`: analytic height-field gradient, no textures)
 - [ ] Normal mapping from textures, simple PBR (GGX) materials
 - [x] Point-light halos in closed form (`Lighting::point_scatter`); night sky with moon and stars

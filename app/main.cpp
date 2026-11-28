@@ -16,6 +16,7 @@ struct Options {
     bool headless = false;
     bool shadows = true;
     bool ao = true;
+    bool bloom = true;
     tw::u32 msaa = 4;
     unsigned threads = 0;
     tw::u32 width = 1280, height = 720;
@@ -27,20 +28,20 @@ struct Options {
 };
 
 void usage() {
-    std::printf(
-        "usage: threadweave [options]\n"
-        "  --headless          render without a window, write PPM frames\n"
-        "  --frames N          number of frames (headless default 120)\n"
-        "  --threads N         worker threads incl. main (default: all cores)\n"
-        "  --size WxH          render resolution (default 1280x720)\n"
-        "  --out DIR           headless output directory (default out)\n"
-        "  --save-every K      headless: also save every K-th frame\n"
-        "  --start SECONDS     headless: scene time of the first frame (default 0)\n"
-        "  --scene NAME        %.*s (default sanctuary)\n"
-        "  --no-shadows        disable shadow maps (sun and point lights)\n"
-        "  --no-ao             disable screen-space ambient occlusion\n"
-        "  --msaa N            anti-aliasing samples per pixel, 1 or 4 (default 4)\n",
-        int(tw::kSceneNames.size()), tw::kSceneNames.data());
+    std::printf("usage: threadweave [options]\n"
+                "  --headless          render without a window, write PPM frames\n"
+                "  --frames N          number of frames (headless default 120)\n"
+                "  --threads N         worker threads incl. main (default: all cores)\n"
+                "  --size WxH          render resolution (default 1280x720)\n"
+                "  --out DIR           headless output directory (default out)\n"
+                "  --save-every K      headless: also save every K-th frame\n"
+                "  --start SECONDS     headless: scene time of the first frame (default 0)\n"
+                "  --scene NAME        %.*s (default sanctuary)\n"
+                "  --no-shadows        disable shadow maps (sun and point lights)\n"
+                "  --no-ao             disable screen-space ambient occlusion\n"
+                "  --no-bloom          disable bloom (and the full-precision colour pass)\n"
+                "  --msaa N            anti-aliasing samples per pixel, 1 or 4 (default 4)\n",
+                int(tw::kSceneNames.size()), tw::kSceneNames.data());
 }
 
 bool parse(int argc, char** argv, Options& o) {
@@ -51,6 +52,8 @@ bool parse(int argc, char** argv, Options& o) {
         if (!std::strcmp(a, "--headless")) o.headless = true;
         else if (!std::strcmp(a, "--no-shadows")) o.shadows = false;
         else if (!std::strcmp(a, "--no-ao")) o.ao = false;
+        else if (!std::strcmp(a, "--no-bloom"))
+            o.bloom = false;
         else if (!std::strcmp(a, "--frames") && (v = next())) o.frames = tw::u32(std::strtoul(v, nullptr, 10));
         else if (!std::strcmp(a, "--threads") && (v = next())) o.threads = unsigned(std::strtoul(v, nullptr, 10));
         else if (!std::strcmp(a, "--save-every") && (v = next())) o.save_every = tw::u32(std::strtoul(v, nullptr, 10));
@@ -114,7 +117,7 @@ int main(int argc, char** argv) {
 
     const double start = tw::now_seconds();
     double sum_ms = 0, sum_xform = 0, sum_shadow = 0, sum_setup = 0, sum_raster = 0, sum_ao = 0,
-           sum_shafts = 0;
+           sum_shafts = 0, sum_post = 0;
     tw::u32 frame = 0;
     for (; opt.frames == 0 || frame < opt.frames; ++frame) {
         if (!presenter->pump_events()) break;
@@ -124,6 +127,7 @@ int main(int argc, char** argv) {
         tw::Lighting lighting = scene.lighting();
         if (!opt.shadows) lighting.shadow.cascades = lighting.shadow.point_resolution = 0;
         if (!opt.ao) lighting.ao.radius = 0.0f;
+        if (!opt.bloom) lighting.bloom.intensity = 0.0f;
         pipeline.render(scene.instances(), scene.camera(), lighting, fb);
         const tw::FrameStats& s = pipeline.stats();
         sum_ms += s.total_ms;
@@ -133,15 +137,17 @@ int main(int argc, char** argv) {
         sum_raster += s.raster_ms;
         sum_ao += s.ao_ms;
         sum_shafts += s.shafts_ms;
+        sum_post += s.post_ms;
         presenter->present(fb, s, frame);
     }
 
     if (frame > 0) {
         const tw::FrameStats& s = pipeline.stats();
         std::printf("%u frames | avg %.2f ms (%.1f fps) | xform %.2f  shadow %.2f  setup %.2f  raster+shade "
-                    "%.2f ms (ao %.2f, shafts %.2f)\n",
+                    "%.2f ms (ao %.2f, shafts %.2f) | post %.2f\n",
                     frame, sum_ms / frame, 1000.0 * frame / sum_ms, sum_xform / frame, sum_shadow / frame,
-                    sum_setup / frame, sum_raster / frame, sum_ao / frame, sum_shafts / frame);
+                    sum_setup / frame, sum_raster / frame, sum_ao / frame, sum_shafts / frame,
+                    sum_post / frame);
         std::printf("triangles: %u submitted, %u rasterized, %u setup chunks, %u shadow setups\n",
                     s.triangles_in, s.triangles_setup, s.setup_chunks, s.shadow_triangles);
         if (s.transmit_tiles > 0)

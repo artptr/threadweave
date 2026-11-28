@@ -2,6 +2,7 @@
 
 #include "core/aligned_array.hpp"
 #include "math/mat4.hpp"
+#include "render/bloom.hpp"
 #include "render/framebuffer.hpp"
 #include "render/mesh.hpp"
 #include "render/raster.hpp"
@@ -41,6 +42,7 @@ struct FrameStats {
     double shadow_ms = 0; // wall clock: shadow map setup + raster (sun cascades + point cubes)
     double ao_ms = 0;     // wall clock: SSAO passes (part of raster_ms; 0 when AO is off)
     double shafts_ms = 0; // wall clock: light shaft passes (part of raster_ms; 0 when off)
+    double post_ms = 0;   // wall clock: bloom and the tonemap of the full-precision colour (0 when off)
     // CPU time summed over all tile jobs (all threads); splits raster_ms into its parts.
     double raster_cpu_ms = 0, ao_cpu_ms = 0, shade_cpu_ms = 0, shafts_cpu_ms = 0;
     u32 triangles_in = 0;    // submitted
@@ -75,6 +77,8 @@ struct FrameStats {
 // perspective faces) per shadowed point light (see ShadowSettings). With ShadowSettings::transmit
 // transparent casters also fill per-texel colour transmittance of the sun cascades they touch.
 // Lighting::shafts adds two half-resolution passes after the raster (march, blur), like SSAO.
+// With full-precision colour (Lighting::bloom, or Framebuffer::enable_hdr) shading writes linear
+// colour and a post pass (bloom, then tonemap and sRGB) fills the colour plane.
 class Pipeline {
 public:
     explicit Pipeline(JobSystem& jobs) : jobs_(jobs) {}
@@ -117,6 +121,7 @@ private:
     void shadow_raster(std::span<const MaterialDesc> materials, Vec3 key_dir);
     void setup_and_bin(const Viewport& vp, u32 tiles_x, u32 tiles);
     void raster_and_shade(Framebuffer& fb, ShadeFrame& shade);
+    void post_process(Framebuffer& fb, const Lighting& lighting);
 
     JobSystem& jobs_;
     FrameStats stats_;
@@ -191,6 +196,8 @@ private:
     std::vector<u32> transmit_slot_;                           // [sun tile] -> slot or kNoTransmit
     u32 transmit_slots_ = 0;
     AlignedArray<float> transmit_; // [slot][4][kTilePixels]: depth, r, g, b
+
+    BloomChain bloom_;
 
     // Light shafts (Lighting::shafts), half resolution like the SSAO planes.
     AlignedArray<float> shaft_raw_[3], shaft_[3], shaft_depth_;

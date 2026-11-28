@@ -1079,6 +1079,10 @@ CastleScene::CastleScene() {
     // (the roof space below the ridge is in the moon's shadow anyway).
     lighting_.shafts.volume_max = {kHallX, kWallH, kHallS};
     lighting_.shafts.outside = 0.03f;
+    // Flames, torches and the moon glow.
+    lighting_.bloom.intensity = 0.7f;
+    lighting_.bloom.threshold = 1.0f;
+    lighting_.bloom.knee = 0.6f;
     lighting_.ao.radius = 0.0f;
     lighting_.point_count = kMaxPointLights;
     // Walls, towers and floors hide each other in large triangles: skip blocks already covered by
