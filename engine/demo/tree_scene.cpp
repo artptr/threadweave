@@ -10,6 +10,16 @@ namespace tw {
 namespace {
 
 constexpr float kWorldHalf = 420.0f;
+// Grass: square patches of kGrassTile over the knoll within kGrassField of the oak. With distance
+// from the eye the grass thins out as its tuft layers shrink into the ground one after another
+// over these bands (wide against a patch, so neighbouring patches differ little), the last gone by
+// kGrassEnd, where the meadow shader alone carries on. The flowering stalks, few and cheap, stand
+// at full height in every layer out to the last band.
+constexpr float kGrassTile = 4.0f;
+constexpr float kGrassField = 58.0f;
+constexpr float kGrassEnd = 56.0f;
+constexpr float kGrassLayerFade[demo::kGrassLayers][2] = {
+    {38.0f, kGrassEnd}, {24.0f, 40.0f}, {15.0f, 29.0f}, {8.0f, 20.0f}};
 using demo::fbm;
 using demo::Rng;
 
@@ -149,6 +159,36 @@ TreeScene::TreeScene()
         ++placed;
     }
 
+    // --- Grass --------------------------------------------------------------------------------
+    for (u32 v = 0; v < kGrassVariants; ++v) {
+        demo::GrassParams gp;
+        gp.seed = 0x6a55ull + v;
+        gp.size = kGrassTile;
+        grass_tiles_[v] = demo::make_grass_tile(gp);
+    }
+    Rng grng{0x9a55ull};
+    const i32 half = i32(std::ceil(kGrassField / kGrassTile));
+    for (i32 j = -half; j < half; ++j)
+        for (i32 i = -half; i < half; ++i) {
+            const float x = (float(i) + 0.5f) * kGrassTile, z = (float(j) + 0.5f) * kGrassTile;
+            const float r = std::sqrt(x * x + z * z);
+            if (r > kGrassField) continue;
+            GrassPatch p;
+            p.centre = {x, terrain_height(x, z), z};
+            const float e = 1.0f;
+            p.gx = (terrain_height(x + e, z) - terrain_height(x - e, z)) / (2.0f * e);
+            p.gz = (terrain_height(x, z + e) - terrain_height(x, z - e)) / (2.0f * e);
+            // Taller and shorter stands; short and thin in the shade under the crown; lower
+            // towards the edge of the field.
+            p.height = (0.85f + 0.45f * fbm(x * 0.045f, z * 0.045f, 2, 77u)) *
+                       (0.4f + 0.6f * smoothstep(2.0f, 9.5f, r)) *
+                       (1.0f - 0.8f * smoothstep(kGrassField - 12.0f, kGrassField, r));
+            p.phase = grng.range(0.0f, kTwoPi);
+            p.variant = u32(grng.next() * float(kGrassVariants)) % kGrassVariants;
+            p.turn = u32(grng.next() * 4.0f) % 4u;
+            grass_.push_back(p);
+        }
+
     // --- Materials ----------------------------------------------------------------------------
     using SM = ShadingModel;
     materials_[kMatGround] = {SM::kMeadow, {1.0f, 1.0f, 1.0f}, 0.05f, {}, 0.0f, {7.5f, 0.6f, -0.3f, 0.35f}};
@@ -167,9 +207,15 @@ TreeScene::TreeScene()
         far.param[2] = 0.5f; // a far tree's "leaves" are leaf clusters
         materials_[kMatFarLeaf0 + k] = far;
     }
+    materials_[kMatGrass] = {SM::kGrass, {1.0f, 1.0f, 1.0f}, 0.08f, {}, 0.0f, {7.5f, 0.6f, -0.3f, 0.8f}};
+    materials_[kMatGrass].two_sided = true;
+    // Ripening seed heads and their stalks: the meadow's colours drawn towards straw.
+    materials_[kMatGrassStalk] = materials_[kMatGrass];
+    materials_[kMatGrassStalk].base = {1.6f, 1.3f, 1.0f};
 
     // --- Instances ----------------------------------------------------------------------------
-    instances_.resize(kInstGroup0 + kPerGroup * tree_.groups.size());
+    grass_first_ = kInstGroup0 + kPerGroup * u32(tree_.groups.size());
+    instances_.resize(grass_first_ + kGrassPerPatch * grass_.size());
     instances_[kInstTerrain] = {&terrain_, Mat4::identity(), kMatGround, &terrain_shadow_};
     instances_[kInstFarBark] = {&far_bark_, Mat4::identity(), kMatBark};
     for (u32 k = 0; k < kLeafKinds; ++k)
@@ -183,6 +229,14 @@ TreeScene::TreeScene()
         for (u32 k = 0; k < kLeafKinds; ++k)
             instances_[i + 1 + k] = {&grp.leaves[k], Mat4::identity(), kMatLeaf0 + k, &grp.leaf_shadow[k]};
         phase_[g] = rng.range(0.0f, kTwoPi);
+    }
+    // Grass casts no shadows: the maps could not resolve blades, and it would double their cost.
+    for (u32 i = 0; i < grass_.size(); ++i) {
+        for (u32 l = 0; l < demo::kGrassLayers; ++l) {
+            MeshInstance* inst = &instances_[grass_first_ + kGrassPerPatch * i + 2 * l];
+            inst[0] = {&no_mesh_, Mat4::identity(), kMatGrass, nullptr, false};
+            inst[1] = {&no_mesh_, Mat4::identity(), kMatGrassStalk, nullptr, false};
+        }
     }
 
     // --- Lighting: late afternoon -------------------------------------------------------------
@@ -249,6 +303,62 @@ void TreeScene::update(double t) {
                         radius * std::cos(orbit)};
     camera_.position.y += terrain_height(camera_.position.x, camera_.position.z);
     camera_.target = {0.4f, 6.8f + 0.6f * near, -0.2f};
+
+    update_grass(tf, gust);
+}
+
+// Sizes each grass patch's tuft layers by its distance from the eye (patches out of view draw
+// nothing) and leans its blades in the wind.
+void TreeScene::update_grass(float t, float gust) {
+    const Vec3 eye = camera_.position;
+    const Vec3 fwd = normalize(camera_.target - eye);
+    // A view cone wide enough for any aspect ratio up to 2.4:1, and a patch's bounding radius.
+    const float ty = std::tan(0.5f * camera_.fovy_radians);
+    const float cone = std::atan(ty * std::sqrt(1.0f + 2.4f * 2.4f));
+    const float reach = 0.75f * kGrassTile + 1.0f;
+    const Vec3 wind = normalize(Vec3{1.0f, 0.0f, 0.35f});
+    for (u32 i = 0; i < grass_.size(); ++i) {
+        const GrassPatch& p = grass_[i];
+        MeshInstance* inst = &instances_[grass_first_ + kGrassPerPatch * i]; // blades, stalks per layer
+        const Vec3 to = p.centre - eye;
+        const float d = length(to);
+        bool visible = d < kGrassEnd;
+        if (visible && d > reach)
+            visible = std::acos(std::clamp(dot(to, fwd) / d, -1.0f, 1.0f)) < cone + std::asin(reach / d);
+        if (!visible) {
+            for (u32 k = 0; k < kGrassPerPatch; ++k) inst[k].mesh = &no_mesh_;
+            continue;
+        }
+        // Gusts roll over the meadow in waves along the wind; the blades bow with them (a shear
+        // along the wind that grows with height) and flutter.
+        const float along = p.centre.x * wind.x + p.centre.z * wind.z;
+        const float wave = 0.5f + 0.5f * std::sin(0.25f * along - 1.6f * t);
+        const float lean = gust * (0.05f + 0.16f * wave * wave) + 0.02f * std::sin(4.1f * t + p.phase);
+        Mat4 bow = Mat4::identity();
+        bow(0, 1) = wind.x * lean;
+        bow(2, 1) = wind.z * lean;
+        Mat4 slope = Mat4::identity(); // stand on the ground's tangent plane
+        slope(1, 0) = p.gx;
+        slope(1, 2) = p.gz;
+        const Mat4 stand = translate(p.centre) * slope * bow;
+        const Mat4 turn = rotate_y(0.5f * kPi * float(p.turn));
+        const demo::GrassTile& tile = grass_tiles_[p.variant];
+        for (u32 l = 0; l < demo::kGrassLayers; ++l) {
+            auto place = [&](MeshInstance& inst, const Mesh& mesh, float fade_from, float fade_to) {
+                const float h = p.height * (1.0f - smoothstep(fade_from, fade_to, d));
+                if (h < 0.02f) {
+                    inst.mesh = &no_mesh_;
+                    return;
+                }
+                Mat4 grow = Mat4::identity(); // blade height
+                grow(1, 1) = h;
+                inst.mesh = &mesh;
+                inst.model = stand * grow * turn;
+            };
+            place(inst[2 * l], tile.blades[l], kGrassLayerFade[l][0], kGrassLayerFade[l][1]);
+            place(inst[2 * l + 1], tile.stalks[l], kGrassLayerFade[0][0], kGrassLayerFade[0][1]);
+        }
+    }
 }
 
 } // namespace tw

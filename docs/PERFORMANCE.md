@@ -473,3 +473,42 @@ settings:
 Raster cpu is a larger share than in the other scenes: most leaf blades cover a few pixels, so
 each costs a setup and a small-triangle raster for little shading. Leaf shadow proxies were cut
 from 4 to 2 triangles per leaf during tuning (shadow ≈ 15 → 7 ms at 10 threads, single frames).
+
+### 2026-11-28 — `tree` scene: a grass meadow
+
+New generator `demo/grass.*`: a square tile of tufted grass (jittered-grid tufts of 5–10 curved,
+tapered blades leaning out of the tuft; a fifth of the tufts send up a stalk with a seed head) in
+4 layers of 1/8, 1/8, 1/4 and 1/2 of the tufts (random tuft order, so every layer covers the tile
+evenly). The scene lays ~650 patches of 4 m over the knoll as instances of 4 tile variants (quarter
+turns, per-patch height, tilted onto the ground's slope by a shear), one instance per layer for the
+blades and one for the stalks. Each frame (`TreeScene::update_grass`) a patch out of a
+conservative view cone or beyond 56 m draws nothing; otherwise each blade layer's height follows a
+smoothstep of the distance, so the meadow thins out by its layers shrinking into the ground one
+after another (8–20 m, 15–29 m, 24–40 m, 38–56 m), and the gusts lean it (a shear along the wind).
+Stalks stay at full height out to the last band. Grass casts no shadows (the maps cannot resolve
+blades, and it would double their cost) but receives them. New `ShadingModel::kGrass` shares the
+meadow's colouring with `kMeadow` (`meadow_tone`). Last-frame hashes at t = 7 s and 50 s are
+unchanged against the previous commit for sanctuary, knot, jungle and castle.
+
+A first version switched each patch between meshes with fewer tufts (and wider, coarser blades) at
+distance thresholds: 57–59 ms at 10 threads, but whole 4 m squares visibly changed texture as the
+camera passed a threshold. Shrinking layers never switch a visible mesh (a layer is dropped below
+2% of its height), and the bands are 12–18 m wide, three or more patches, so neighbouring patches
+differ little. It costs more because a shrinking layer still draws all its blades: the layers seen
+furthest off (the first three) have blades of 3 triangles instead of 5 to make up some of that
+(−0.8 ms). Stalks needed to be wider than life (9 mm, heads 32 mm) to stay visible at 10–30 m;
+the switching version had got that from its widened far blades.
+
+`tw_bench --scene tree --threads 1,10 --frames 150` (+20 warmup), 1280×720, 4x MSAA, two runs each
+(machine under load from other jobs, load average 5–7); before = previous commit:
+
+| threads |        | frame ms       | xform      | setup        | raster+shade   | rast cpu       | shade cpu      | shade/px | fps        |
+|--------:|--------|---------------:|-----------:|-------------:|---------------:|---------------:|---------------:|---------:|-----------:|
+| 1       | before | 280.26, 286.61 | 5.71, 5.82 | 29.44, 30.12 | 213.05, 217.56 | 60.07, 61.16   | 143.77, 146.89 | 1.436    | 3.6, 3.5   |
+| 1       | after  | 394.44, 396.83 | 9.39, 9.33 | 46.24, 46.59 | 305.40, 307.36 | 96.49, 97.23   | 197.68, 198.75 | 1.779    | 2.5, 2.5   |
+| 10      | before | 45.06, 45.13   | 4.67, 4.72 | 5.78, 5.79   | 28.41, 28.43   | 74.98, 75.26   | 179.42, 179.30 | 1.436    | 22.2, 22.2 |
+| 10      | after  | 64.43, 64.52   | 8.63, 8.51 | 8.78, 8.82   | 40.43, 40.54   | 124.18, 125.15 | 248.49, 250.21 | 1.779    | 15.5, 15.5 |
+
+~1.26M triangles submitted (+~460k), ~630k rasterized (+~230k); shadow setups unchanged. Most of
+the cost is per pixel: blades about a pixel wide make most meadow pixels MSAA edge pixels, so they
+are shaded ~1.78 times instead of ~1.44, and the raster walks many small triangles.

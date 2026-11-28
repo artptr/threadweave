@@ -55,7 +55,8 @@ There is no human in the loop to look at a window. After any rendering change:
 - `engine/demo` demo scenes behind `Scene` / `make_scene` (`sanctuary` = app default, `knot` = bench default,
   `jungle` = lost city in a rainforest, `castle` = moonlit castle with torches and guards,
   `tree` = a procedurally grown oak in a meadow); `procedural.hpp` has the construction-time noise
-  and RNG, `geometry.hpp` the mesh-building helpers, `tree_gen.hpp` the tree generator
+  and RNG, `geometry.hpp` the mesh-building helpers, `tree_gen.hpp` the tree generator,
+  `grass.hpp` instanceable grass tiles in layers that a scene shrinks away with distance
 - `app/` CLI + presenters (SDL3 window, headless PPM)
 - `tests/` tiny in-house harness (`TW_TEST`, `TW_EXPECT`), `bench/` `tw_bench`
 - `tools/check_portability.cmake` intrinsics/asm scanner

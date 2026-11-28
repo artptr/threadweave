@@ -1,5 +1,6 @@
 #include "demo/castle_scene.hpp"
 #include "demo/demo_scene.hpp"
+#include "demo/grass.hpp"
 #include "demo/jungle_scene.hpp"
 #include "demo/sanctuary_scene.hpp"
 #include "demo/tree_scene.hpp"
@@ -8,6 +9,8 @@
 #include "render/pipeline.hpp"
 #include "test.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <unordered_set>
 
 using namespace tw;
@@ -178,4 +181,42 @@ TW_TEST(tree_generator_shape) {
     // Same parameters, same tree.
     TreeScene again;
     TW_EXPECT(again.tree().nodes == tree.nodes && again.tree().leaves == tree.leaves);
+}
+
+TW_TEST(grass_tile_layers) {
+    // A grass tile's tuft layers: 1/8, 1/8, 1/4 and 1/2 of the tufts, together all of them, every
+    // layer spread over the whole tile (blades may lean a little past its edge) and rooted at the
+    // ground.
+    demo::GrassParams p;
+    p.seed = 3;
+    const demo::GrassTile tile = demo::make_grass_tile(p);
+    TW_EXPECT(tile.tufts == 64 * 4);
+    TW_EXPECT(tile.blade_count >= tile.tufts * p.blades_min && tile.blade_count <= tile.tufts * p.blades_max);
+    TW_EXPECT(tile.stalk_count > tile.tufts / 10 && tile.stalk_count < tile.tufts / 3);
+    u32 tris = 0, stalk_tris = 0;
+    for (u32 l = 0; l < demo::kGrassLayers; ++l) {
+        tris += tile.blades[l].triangle_count();
+        stalk_tris += tile.stalks[l].triangle_count();
+    }
+    // Coarse (3-triangle) blades in the first p.coarse_layers layers, 5 triangles elsewhere.
+    TW_EXPECT(tris > 3 * tile.blade_count && tris < 5 * tile.blade_count &&
+              stalk_tris == 5 * tile.stalk_count);
+    TW_EXPECT(tile.blades[0].triangle_count() % 3 == 0 && tile.blades[3].triangle_count() % 5 == 0);
+    const u32 t1 = tile.blades[1].vertex_count() / 5, t3 = tile.blades[3].vertex_count() / 7; // blades
+    TW_EXPECT(t3 > 3 * t1 && t3 < 5 * t1);
+    for (u32 l = 0; l < demo::kGrassLayers; ++l) {
+        const Mesh& m = tile.blades[l];
+        float lo = 1e9f, hi = -1e9f, reach = 0.0f, xmin = 1e9f, xmax = -1e9f;
+        for (u32 v = 0; v < m.vertex_count(); ++v) {
+            lo = std::min(lo, m.py[v]);
+            hi = std::max(hi, m.py[v]);
+            xmin = std::min(xmin, m.px[v]);
+            xmax = std::max(xmax, m.px[v]);
+            reach = std::max(reach, std::max(std::fabs(m.px[v]), std::fabs(m.pz[v])));
+        }
+        TW_EXPECT(lo < 0.0f && lo > -0.1f);
+        TW_EXPECT(hi > 0.4f && hi < 1.0f);
+        TW_EXPECT(reach < 0.5f * p.size + 0.6f);
+        TW_EXPECT(xmax - xmin > 0.8f * p.size);
+    }
 }

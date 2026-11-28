@@ -726,21 +726,34 @@ TW_NOINLINE Shaded shade_bark(const MaterialDesc& m, const Surface& s) {
     return {c, albedo, nb, spec_k};
 }
 
+// The meadow's grass colour at pos, shared by the ground (kMeadow) and the blades on it (kGrass):
+// lush and dry patches at two scales plus `fine` (0..1) detail. `litter` is how far pos lies within
+// the leaf litter under the tree (param[0] around (param[1], param[2])).
+struct MeadowTone {
+    Vec3 a;
+    float litter;
+};
+TW_FORCEINLINE MeadowTone meadow_tone(const MaterialDesc& m, Vec3 pos, float fine) {
+    const float big = value_noise3(pos * 0.035f);
+    const float mid = value_noise3(pos * 0.31f + Vec3{3.7f, 0.0f, 1.1f});
+    Vec3 a =
+        lerp(Vec3{0.05f, 0.095f, 0.022f}, Vec3{0.14f, 0.19f, 0.05f}, 0.45f * mid + 0.3f * big + 0.25f * fine);
+    a = lerp(a, Vec3{0.27f, 0.24f, 0.10f}, 0.65f * smoothstep(0.55f, 0.85f, big + 0.25f * mid)); // dry grass
+    const float dx = pos.x - m.param[1], dz = pos.z - m.param[2];
+    const float r = std::sqrt(dx * dx + dz * dz) + 1.8f * (mid - 0.5f);
+    return {a, 1.0f - smoothstep(0.25f * m.param[0], m.param[0], r)};
+}
+
 // Meadow grass (ShadingModel::kMeadow): lush and dry patches at several scales, wildflowers near
 // the eye, leaf litter under the tree.
 TW_NOINLINE Shaded shade_meadow(const MaterialDesc& m, const Surface& s) {
     const Vec3 pos = s.pos, n = s.n;
     const float fade = 1.0f - smoothstep(25.0f, 90.0f, s.dist);
-    const float big = value_noise3(pos * 0.035f);
-    const float mid = value_noise3(pos * 0.31f + Vec3{3.7f, 0.0f, 1.1f});
     const float fine = 0.5f + (value_noise3(pos * 2.9f) - 0.5f) * fade;
-    Vec3 a = lerp(Vec3{0.05f, 0.095f, 0.022f}, Vec3{0.14f, 0.19f, 0.05f}, 0.45f * mid + 0.3f * big + 0.25f * fine);
-    a = lerp(a, Vec3{0.27f, 0.24f, 0.10f}, 0.65f * smoothstep(0.55f, 0.85f, big + 0.25f * mid)); // dry grass
-    a = lerp(a, a * Vec3{0.8f, 0.72f, 0.6f}, 1.0f - smoothstep(0.75f, 0.9f, n.y));               // banks
+    const MeadowTone t = meadow_tone(m, pos, fine);
+    Vec3 a = lerp(t.a, t.a * Vec3{0.8f, 0.72f, 0.6f}, 1.0f - smoothstep(0.75f, 0.9f, n.y)); // banks
     // Under the tree: trampled, shaded grass and last year's leaves.
-    const float dx = pos.x - m.param[1], dz = pos.z - m.param[2];
-    const float r = std::sqrt(dx * dx + dz * dz) + 1.8f * (mid - 0.5f);
-    const float litter = 1.0f - smoothstep(0.25f * m.param[0], m.param[0], r);
+    const float litter = t.litter;
     a = lerp(a, lerp(Vec3{0.13f, 0.09f, 0.045f}, Vec3{0.07f, 0.1f, 0.03f}, fine), 0.7f * litter);
     // Wildflowers: white and yellow specks.
     const float ffade = m.param[3] * (1.0f - smoothstep(6.0f, 22.0f, s.dist)) * (1.0f - litter);
@@ -752,6 +765,40 @@ TW_NOINLINE Shaded shade_meadow(const MaterialDesc& m, const Surface& s) {
     }
     const Vec3 albedo = a * m.base;
     return {albedo * s.light + s.key * (m.specular * s.spec), albedo, n, m.specular};
+}
+
+// Grass blades (ShadingModel::kGrass), two-sided, so n faces the eye: shade with the sky-side
+// normal instead, so a blade seen from behind is not lit like the underside of the ground.
+TW_NOINLINE Shaded shade_grass(const MaterialDesc& m, const PointConsts& pc, const Surface& s) {
+    const Vec3 pos = s.pos, v = s.v, key_dir = s.key_dir;
+    const Vec3 n = s.n.y < 0.0f ? -s.n : s.n;
+    // Blade-to-blade tone (mostly across, little along a blade), faded before it would alias.
+    const float fade = 1.0f - smoothstep(12.0f, 40.0f, s.dist);
+    const float blade = 0.5f + (value_noise3(Vec3{pos.x * 9.0f, pos.y * 1.5f, pos.z * 9.0f}) - 0.5f) * fade;
+    const MeadowTone t = meadow_tone(m, pos, blade);
+    // Clumps: some stands darker and denser-looking, some paler.
+    const float clump = value_noise3(pos * 0.75f + Vec3{11.0f, 0.0f, 7.0f});
+    Vec3 a = t.a * ((0.8f + 0.45f * blade) * (0.7f + 0.6f * clump));
+    a = lerp(a, Vec3{0.2f, 0.16f, 0.07f}, 0.5f * t.litter); // drier, sparser under the tree
+    const Vec3 albedo = a * m.base;
+    const Vec3 amb = lerp(pc.amb_ground, pc.amb_sky, n.y * 0.5f + 0.5f) * s.ao;
+    const float wrap = max0((dot(n, key_dir) + 0.5f) * (1.0f / 1.5f));
+    Vec3 c = albedo * (amb + s.key * wrap + s.fill);
+    // Looking towards the sun, light comes through the blades: the meadow glows yellow-green.
+    float toward = max0(-dot(v, key_dir));
+    toward *= toward;
+    c += s.key * albedo * Vec3{1.25f, 1.45f, 0.5f} * (m.param[3] * (0.12f + toward * toward));
+    const float spec_k = m.specular * (1.0f - t.litter);
+    c += s.key * (spec_k * s.spec);
+    // Far off only the blades' mean colour counts: turn into the ground's own shading (as
+    // kMeadow, facing up), so where the scene shrinks the grass into the ground there is no seam.
+    const float far = smoothstep(26.0f, 50.0f, s.dist);
+    if (far > 0.0f) {
+        const Vec3 ag = lerp(t.a, Vec3{0.1f, 0.095f, 0.038f}, 0.7f * t.litter) * m.base;
+        const Vec3 cg = ag * (pc.amb_sky * s.ao + s.key * max0(key_dir.y) + s.fill);
+        c = lerp(c, cg, far);
+    }
+    return {c, albedo, n, spec_k};
 }
 
 // Wood grain along a world axis (ShadingModel::kWood), optionally in planks.
@@ -1004,8 +1051,9 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     // thin leaves are lit from both sides: they look up on the side the light comes from.
     float sun = 1.0f;
     const float sun_from = m.model == ShadingModel::kFoliage ? -0.4f : 0.0f;
-    const bool lit_through =
-        m.model == ShadingModel::kGlass || (m.model == ShadingModel::kFoliage && m.param[3] > 0.0f);
+    const bool lit_through = m.model == ShadingModel::kGlass ||
+                             (m.model == ShadingModel::kFoliage && m.param[3] > 0.0f) ||
+                             m.model == ShadingModel::kGrass;
     const Vec3 sun_n = lit_through && dot(n, key_dir) < 0.0f ? -n : n;
     if (f.shadow.cascades != 0 && m.model != ShadingModel::kEmissive && m.model != ShadingModel::kFlame &&
         (dot(sun_n, key_dir) > sun_from || m.model == ShadingModel::kWater))
@@ -1145,6 +1193,14 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
                          : m.model == ShadingModel::kWood         ? shade_wood(m, surf)
                          : m.model == ShadingModel::kBark         ? shade_bark(m, surf)
                                                                   : shade_meadow(m, surf);
+        c = r.c;
+        albedo = r.albedo;
+        pl_normal = r.normal;
+        spec_k = r.spec_k;
+        break;
+    }
+    case ShadingModel::kGrass: {
+        const Shaded r = shade_grass(m, pc, surf);
         c = r.c;
         albedo = r.albedo;
         pl_normal = r.normal;

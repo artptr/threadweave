@@ -86,7 +86,7 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      equations, then the triangle's `MaterialDesc` (from the scene's material table,
      `Lighting::materials`) picks a `ShadingModel`: metal, checker, terrain, animated water with sky
      reflection, tiled stone, foliage, matte, crystal, emissive, mossy masonry, jungle ground,
-     bump-mapped masonry, polished metal, wood, flame, glass, bark, meadow.
+     bump-mapped masonry, polished metal, wood, flame, glass, bark, meadow, grass.
      Lighting is key + fill Blinn-Phong, hemispheric ambient (`Lighting::ambient_scale`) and up to
      16 windowed point lights; fog is exponential or analytic height fog with sun in-scattering,
      ACES tonemap, 4096-entry sRGB LUT. Background pixels shade a procedural sky, optionally with
@@ -110,9 +110,13 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      their far side, and look up its shadow on that side, like glass); bark plates and furrows
      that bump the shading normal by finite differences of ridged noise stretched along y, with
      moss and lichen (`kBark`); meadow grass in lush and dry patches with wildflowers and leaf
-     litter under a tree (`kMeadow`). Patterns fade out with distance before they would alias, since MSAA does not
-     filter inside a triangle. These materials and the cloudy sky live in `TW_NOINLINE` functions
-     so they do not bloat `shade_point` for the others.
+     litter under a tree (`kMeadow`); grass blades that take the meadow's colour at their own
+     position, so they match the ground they grow from, shade with the sky-side normal of the
+     two-sided blade, glow when looking towards the sun and turn into the ground's own shading with
+     distance, so the field has no seam where the scene stops drawing blades (`kGrass`). Patterns
+     fade out with distance before they would alias, since MSAA does not filter inside a triangle.
+     These materials and the cloudy sky live in `TW_NOINLINE` functions so they do not bloat
+     `shade_point` for the others.
    - **Bump mapping without textures** (`kMasonry`): the shading normal is tilted by the analytic
      gradient of a procedural height field in the face's plane (projected along the dominant
      normal axis; top faces get a paving grid): rows of random block length and offset, a

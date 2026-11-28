@@ -76,6 +76,11 @@ enum class ShadingModel : u32 {
     // eye (param[3] amount); leaf litter and bare soil under a tree within param[0] of
     // (param[1], param[2]) in x, z. specular.
     kMeadow,
+    // Grass blades on a kMeadow ground (use two_sided): the meadow's own lush and dry patches,
+    // tinted by base, so blades match the ground they grow from (param[0..2] as for kMeadow: under
+    // the tree they are drier). Shading normals are taken on the sky side; param[3] = sunlight
+    // glowing through the blades when looking towards the sun. specular: waxy sheen.
+    kGrass,
 };
 
 // How a material's surfaces combine with what lies behind them. Transparent materials (not

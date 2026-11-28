@@ -34,9 +34,11 @@ Demo scenes (`--scene NAME`):
   crown, so limbs fork, compete for room and thin out inside the crown), with pipe-model radii
   tapering from a flared, buttressed trunk with surface roots down to twigs. ~68k individual folded
   leaves sit in clusters at the twig tips, are lit through from behind, and cast dappled shadows;
-  the large limbs sway in a gusting breeze. Bump-mapped bark with moss and lichen, a meadow with
-  wildflowers, and smaller trees from the same generator on the hills. About 0.8M triangles,
-  ~22 fps at 1280×720 on the same laptop.
+  the large limbs sway in a gusting breeze. Bump-mapped bark with moss and lichen; the knoll is a
+  meadow of tufted grass with nodding seed heads that ripples as the gusts roll across it, glows
+  when backlit and turns short and dry in the shade under the crown, over ground with wildflowers;
+  smaller trees from the same generator on the hills. About 1.26M triangles, ~15 fps at 1280×720
+  on the same laptop.
 - `knot`: the milestone-1 scene, a 148k-triangle torus knot casting a shadow on a fogged checker
   ground, ~76 fps (~99 fps with `--msaa 1`).
   `tw_bench` uses it by default so numbers stay comparable (see [docs/PERFORMANCE.md](docs/PERFORMANCE.md)).

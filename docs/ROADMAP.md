@@ -53,9 +53,14 @@ presenters, tests (fill rule, clipping, determinism), benchmark, CI.
       `castle` (moonlit castle: great hall, 16 shadowed torch lights, patrolling guards, a camera
       path through hall and courtyard, ~235k triangles),
       `tree` (a procedurally grown oak: space colonization, pipe-model radii, ~68k individual
-      leaves, limbs swaying in the wind)
+      leaves, limbs swaying in the wind; a meadow of instanced grass patches that thins with
+      distance by shrinking tuft layers, and wind)
 - [ ] `tree` cost: rasterizing ~70k tiny leaf blades dominates (most cover a few pixels); a
-      per-limb leaf LOD (fewer, larger blades with distance) and per-group culling would help
+      per-limb leaf LOD (fewer, larger blades with distance) and per-group culling would help.
+      The grass adds ~40% (shading: thin blades make most meadow pixels MSAA edge pixels, ~1.78
+      shades per pixel instead of ~1.44; and shrinking layers still draw all their blades);
+      shading one sample per pixel for grass-only pixels, or a cheaper stand-in for the far
+      layers (a few wide cards per tuft), would win much of it back
 - [ ] `jungle` cost: per-cluster culling for the merged foliage (most of its 0.9M triangles are
       off-screen or behind the canopy), cheaper leaf shading (6 noise lookups per pixel), shadow
       proxies for palm fronds
