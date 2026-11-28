@@ -773,3 +773,28 @@ preset, before/after interleaved, median of 3 runs (shadow / transform, ms):
 Frame at 8 threads: tree 45.31 → 44.79 ms (−1.1%), jungle 38.71 → 38.45, the others within 0.5%.
 The rest of tree's shadow setup is the arithmetic the exact output needs; its raster already uses
 the row-limited block kernel.
+
+### 2026-11-28 — `tree` shading: tried and dropped
+
+Tree's shading at 1 thread (~175 ms shade cpu) splits into edge pixels (`resolve_edge_pixel`
+with `shade_point` inlined, ~21% of all samples; ~74 ns per evaluation against ~24 ns in
+interior pixels), sun PCF (7%), the cloudy sky (6%), meadow/grass/leaves (5/4/3.5%), interior
+pixels (4%) and SSAO (3.5%). Nothing below was kept:
+
+- Shading all of a material's triangles in an edge pixel once, crossing ones included (an
+  `EdgeMerge::kMaterial` level beside the same-surface merge, for grass blades and stalks):
+  deterministic, other scenes unchanged, shades per pixel 1.520 → 1.427, shade cpu −6% at 1
+  thread (frame −3%) and −4% at 8 (frame within noise). But at t = 50 s ~38k pixels moved by 8
+  code values or more, nearly all in the near grass: each pixel takes one blade's tone instead of
+  the mean of the blades crossing it, so the meadow turns grainy up close (and would shimmer as it
+  sways). Most remaining edge groups are grass against ground, sky or leaves, which stay
+  supersampled by design, hence the small gain.
+- `TriSetup` aligned to 64 bytes (size 196 → 256), to test whether edge pixels stall on the
+  setups of their many tiny triangles: shade cpu +1.5%. Cache lines are not the main cost there.
+- Exact early-out from the clouds' fBm once the remaining octaves cannot lift the density above
+  the coverage threshold (alpha is exactly 0 below it): sound, but one sky pixel changed by one
+  code value. Restructuring the octave loop changed which multiply of `1.6f * x + 1.2f * y` the
+  compiler fuses into a multiply-add (`-ffp-contract=fast`), so later octaves sample slightly
+  different coordinates.
+- Skipping the meadow's fine noise where its weight has faded to exactly 0 (beyond 90 m, 46% of
+  meadow evaluations): exact, but within run-to-run noise.
