@@ -798,3 +798,16 @@ pixels (4%) and SSAO (3.5%). Nothing below was kept:
   different coordinates.
 - Skipping the meadow's fine noise where its weight has faded to exactly 0 (beyond 90 m, 46% of
   meadow evaluations): exact, but within run-to-run noise.
+
+### 2026-11-28 — `tree` SSAO: where the time goes (nothing changed)
+
+SSAO is ~1.9 ms of tree's ~50 ms frame at 8 threads (3.7%) and 11.1 ms at 1 thread. Measured
+at 1 thread by switching parts off (output wrong, timing only): the blur pass 2.2 ms, the
+per-texel work before the samples ~0.4 ms, the 12-sample loops of `ssao_tile` ~8.5 ms. Of those,
+the depth gathers are 0.85 ms; the per-sample `near / depth` divides, the occlusion term's square
+root and divide, and the normal read from each texel's `TriSetup` cost nothing measurable. So a
+precomputed full-resolution view-depth plane (one divide per pixel instead of per sample, exact)
+would gain nothing. `vecreport`: the sample-position and occlusion loops are vectorized at width
+4; the gather loop and the blur's weighted sum are scalar (the blur's sum keeps its order to stay
+exact). What is left is vectorized arithmetic. Faster variants change pixels (8 samples instead
+of 12, a separable blur, quarter-resolution AO) for at most ~1–1.5% of tree's frame each.
