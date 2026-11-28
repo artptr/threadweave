@@ -39,13 +39,16 @@ presenters, tests (fill rule, clipping, determinism), benchmark, CI.
 - [ ] Normal mapping from textures, simple PBR (GGX) materials
 - [x] Point-light halos in closed form (`Lighting::point_scatter`); night sky with moon and stars
 - [x] Tiled point-light culling (sub-frustum + depth range per tile, bit-identical)
-- [ ] Shadowed volumetric light: moonlight shafts through windows (ray-march the cascades at
-      half resolution, blur like SSAO)
+- [x] Shadowed volumetric light (`Lighting::shafts`): the sun cascades ray-marched at half
+      resolution with a 4×4 step-offset pattern, blurred and upsampled like SSAO
 - [x] Transparency: alpha, additive and glass materials in a per-pixel k-buffer (4 nearest
       fragments, MSAA coverage per sample), composited back to front in HDR; order-independent
-- [ ] Transparency: coloured shadows through glass (a transmittance map per cascade, multiplied
-      along the light), refraction offsets of what lies behind (screen-space, from the opaque
-      colour of the tile), a cheaper glass shading path when several layers overlap
+- [x] Coloured shadows through glass (`ShadowSettings::transmit`): per sun-cascade texel the
+      product of the transparent casters' transmittance, stained-glass panes included
+- [ ] Coloured shadows from point lights (cube maps); shafts dimmed by glass between the camera
+      and the opaque surface (today they are added over the composited colour)
+- [ ] Transparency: refraction offsets of what lies behind (screen-space, from the opaque colour
+      of the tile), a cheaper glass shading path when several layers overlap
 
 ## Milestone 4 — demo
 - [ ] Scene/timeline system, camera paths (`Scene` interface + `--scene` exist; no timeline yet)

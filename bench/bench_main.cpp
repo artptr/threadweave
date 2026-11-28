@@ -79,17 +79,19 @@ int main(int argc, char** argv) {
         "msaa %ux\n",
         scene_name.c_str(), width, height, frames, warmup, hw, shadows ? "on" : "off", ao ? "on" : "off",
         msaa);
-    // "raster+shade" is the whole tile stage; "ao" is the SSAO part of it (wall clock).
+    // "raster+shade" is the whole tile stage; "ao" and "shafts" are the SSAO and light shaft parts of
+    // it (wall clock).
     // "shade/px": shading evaluations per pixel (1.00 without MSAA; edge pixels shade each triangle).
-    std::printf("%8s %9s %8s %8s %8s %13s %7s %9s %8s %9s %8s %8s %8s\n", "threads", "frame ms", "xform",
-                "shadow", "setup", "raster+shade", "ao", "rast cpu", "ao cpu", "shade cpu", "shade/px", "fps",
-                "speedup");
+    std::printf("%8s %9s %8s %8s %8s %13s %7s %7s %9s %8s %10s %9s %8s %8s %8s\n", "threads", "frame ms",
+                "xform", "shadow", "setup", "raster+shade", "ao", "shafts", "rast cpu", "ao cpu",
+                "shafts cpu", "shade cpu", "shade/px", "fps", "speedup");
 
     double baseline = 0.0;
     for (unsigned t : threads) {
         JobSystem jobs(t);
         Pipeline pipeline(jobs);
         double total = 0, xf = 0, sh = 0, su = 0, ra = 0, rc = 0, sc = 0, ao_w = 0, ao_c = 0, pts = 0;
+        double sf_w = 0, sf_c = 0;
         for (u32 f = 0; f < warmup + frames; ++f) {
             scene.update(f / 60.0);
             Lighting lighting = scene.lighting();
@@ -109,13 +111,16 @@ int main(int argc, char** argv) {
             sc += s.shade_cpu_ms;
             ao_w += s.ao_ms;
             ao_c += s.ao_cpu_ms;
+            sf_w += s.shafts_ms;
+            sf_c += s.shafts_cpu_ms;
             pts += s.shaded_points;
         }
         const double avg = total / frames;
         if (baseline == 0.0) baseline = avg;
-        std::printf("%8u %9.2f %8.2f %8.2f %8.2f %13.2f %7.2f %9.2f %8.2f %9.2f %8.3f %8.1f %7.2fx\n",
+        std::printf("%8u %9.2f %8.2f %8.2f %8.2f %13.2f %7.2f %7.2f %9.2f %8.2f %10.2f %9.2f %8.3f %8.1f "
+                    "%7.2fx\n",
                     jobs.thread_count(), avg, xf / frames, sh / frames, su / frames, ra / frames,
-                    ao_w / frames, rc / frames, ao_c / frames, sc / frames,
+                    ao_w / frames, sf_w / frames, rc / frames, ao_c / frames, sf_c / frames, sc / frames,
                     pts / frames / (double(width) * height), 1000.0 / avg, baseline / avg);
     }
     return 0;

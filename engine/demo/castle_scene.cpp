@@ -1067,6 +1067,18 @@ CastleScene::CastleScene() {
     lighting_.shadow.splits[3] = 220.0f;
     lighting_.shadow.caster_reach = 80.0f;
     lighting_.shadow.point_resolution = 256;
+    lighting_.shadow.transmit = true; // the stained glass throws coloured moonlight
+    // Moonbeams in the smoky hall: coloured through the stained glass, plain through the doorways.
+    // The night air outside is clear, with only a trace of scattering.
+    lighting_.shafts.density = 0.1f;
+    lighting_.shafts.anisotropy = 0.2f;
+    lighting_.shafts.max_distance = 30.0f;
+    lighting_.shafts.steps = 16;
+    lighting_.shafts.volume_min = {-kHallX, kFoot, kHallN};
+    // Up to the wall tops only: above them the box would hold the open air over the roof slopes
+    // (the roof space below the ridge is in the moon's shadow anyway).
+    lighting_.shafts.volume_max = {kHallX, kWallH, kHallS};
+    lighting_.shafts.outside = 0.03f;
     lighting_.ao.radius = 0.0f;
     lighting_.point_count = kMaxPointLights;
     // Walls, towers and floors hide each other in large triangles: skip blocks already covered by

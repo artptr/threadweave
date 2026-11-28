@@ -440,6 +440,29 @@ TW_FORCEINLINE void cover_block(float z_block, float dzdx, float dzdy, const Blo
     }
 }
 
+// Plain coverage of one 8x8 block (raster_cover_in_tile): cover and depth where inside.
+template <bool kEdgeTest>
+TW_FORCEINLINE void plain_cover_block(float z_block, float dzdx, float dzdy, const BlockEdges& be,
+                                      u8* TW_RESTRICT cover, float* TW_RESTRICT d) {
+    const i32 a0 = be.a[0], a1 = be.a[1], a2 = be.a[2];
+    const i32 b0 = be.b[0], b1 = be.b[1], b2 = be.b[2];
+    const i32 c0 = be.e[0], c1 = be.e[1], c2 = be.e[2];
+    for (u32 i = 0; i < kBlockPixels; ++i) {
+        const i32 x = i32(i % kBlockSize);
+        const i32 y = i32(i / kBlockSize);
+        const float z = z_block + dzdx * float(x) + dzdy * float(y);
+        bool pass = true;
+        if constexpr (kEdgeTest) {
+            const i32 inside = (c0 + a0 * x + b0 * y) | (c1 + a1 * x + b1 * y) | (c2 + a2 * x + b2 * y);
+            pass = inside >= 0;
+        }
+        const float old_z = d[i];
+        const u8 old_c = cover[i];
+        d[i] = pass ? z : old_z;
+        cover[i] = pass ? u8(1) : old_c;
+    }
+}
+
 // Inserts a fragment into pixel i's list, keeping the kMaxFragments nearest sorted nearest first.
 TW_FORCEINLINE void insert_fragment(const FragmentTile& ft, usize i, float z, u32 id, u8 mask) {
     const u32 n = ft.count[i];
@@ -503,6 +526,24 @@ void raster_fragments_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile
         fragments_in_tile<1>(t, id, tile_x0, tile_y0, opaque_depth, out);
     else
         fragments_in_tile<kMaxSamples>(t, id, tile_x0, tile_y0, opaque_depth, out);
+}
+
+void raster_cover_in_tile(const DepthSetup& t, i32 tile_x0, i32 tile_y0, u8* cover, float* depth) {
+    const TileSpan<1> span = tile_span<1>(t, tile_x0, tile_y0);
+    for (i32 by = span.y_begin; by <= span.y_end; by += kBlock)
+        for (i32 bx = span.x_begin; bx <= span.x_end; bx += kBlock) {
+            i64 e[3];
+            for (int k = 0; k < 3; ++k) e[k] = t.a[k] * bx + t.b[k] * by + t.c[k];
+            BlockEdges be{};
+            bool accept;
+            if (!classify_block(t, e, span.dc[0], be, accept)) continue;
+            const usize block = tile_local_index(u32(bx - tile_x0), u32(by - tile_y0));
+            const float z_block = depth_at(t, float(bx) + span.sx[0], float(by) + span.sy[0]);
+            if (accept)
+                plain_cover_block<false>(z_block, t.z[1], t.z[2], be, cover + block, depth + block);
+            else
+                plain_cover_block<true>(z_block, t.z[1], t.z[2], be, cover + block, depth + block);
+        }
 }
 
 void raster_triangle_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float* tile_depth,

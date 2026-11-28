@@ -99,6 +99,12 @@ void raster_triangle_samples_in_tile_bounded(const DepthSetup& t, u32 id, i32 ti
 // Depth-only variant (shadow maps): depth test GREATER, writes depth only.
 void raster_depth_in_tile(const DepthSetup& t, i32 tile_x0, i32 tile_y0, float* tile_depth);
 
+// Coverage without a depth test (coloured shadows): for every pixel centre of the tile inside the
+// triangle, sets cover[i] = 1 and depth[i] to the triangle's depth there; other pixels are left as
+// they are. Same exact edge functions and depth expression as raster_depth_in_tile. Both arrays
+// hold kTilePixels elements, block-linear; the caller visits the triangle's bbox and resets cover.
+void raster_cover_in_tile(const DepthSetup& t, i32 tile_x0, i32 tile_y0, u8* cover, float* depth);
+
 // Order-independent transparency: per pixel, the kMaxFragments nearest transparent fragments
 // that lie in front of the opaque surface in at least one sample, sorted nearest first by
 // (depth at the pixel centre descending, triangle id ascending). Keeping the k nearest of a set

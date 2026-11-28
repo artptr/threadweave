@@ -3,6 +3,7 @@
 #include "core/assert.hpp"
 #include "math/hash.hpp"
 #include "render/framebuffer.hpp"
+#include "render/shafts.hpp"
 #include "render/ssao.hpp"
 
 #include <algorithm>
@@ -336,10 +337,31 @@ TW_FORCEINLINE float shadow_pcf(const float* TW_RESTRICT depth, u32 res, float u
     return sum * (1.0f / float(kTaps * kTaps));
 }
 
+// Bilinear coloured-shadow transmittance around map NDC (u, v) of cascade i, receiver depth z.
+TW_NOINLINE Vec3 transmit_bilinear(const ShadowFrame& s, u32 i, float u, float v, float z) {
+    const float half = 0.5f * float(s.resolution);
+    const float sx = u * half + (half - 0.5f), sy = (half - 0.5f) - v * half;
+    const float flx = std::floor(sx), fly = std::floor(sy);
+    const float fx = sx - flx, fy = sy - fly;
+    const i32 last = i32(s.resolution) - 1;
+    const u32 x0 = u32(std::clamp(i32(flx), 0, last)), x1 = u32(std::clamp(i32(flx) + 1, 0, last));
+    const u32 y0 = u32(std::clamp(i32(fly), 0, last)), y1 = u32(std::clamp(i32(fly) + 1, 0, last));
+    // Most lookups fall in a tile no transparent caster touched: all four taps would return 1.
+    const u32 tiles_x = s.resolution / kTileSize;
+    if (x0 / kTileSize == x1 / kTileSize && y0 / kTileSize == y1 / kTileSize &&
+        s.transmit_slot[(i * tiles_x + y0 / kTileSize) * tiles_x + x0 / kTileSize] == kNoTransmit)
+        return {1.0f, 1.0f, 1.0f};
+    const Vec3 top = lerp(transmit_texel(s, i, x0, y0, z), transmit_texel(s, i, x1, y0, z), fx);
+    const Vec3 bottom = lerp(transmit_texel(s, i, x0, y1, z), transmit_texel(s, i, x1, y1, z), fx);
+    return lerp(top, bottom, fy);
+}
+
 // Looks pos up in cascade i. False if it lies outside the cascade (with room for the filter and
-// the normal offset); otherwise the lit fraction and how close to the cascade border it is.
+// the normal offset); otherwise the lit fraction and how close to the cascade border it is, and
+// with kTint (coloured shadows) the transmittance of transparent casters in front of the point.
+template <bool kTint>
 TW_FORCEINLINE bool shadow_cascade_lookup(const ShadowFrame& s, u32 i, Vec3 lp, Vec3 ln, float limit,
-                                          float& vis, float& edge) {
+                                          float& vis, float& edge, Vec3& tint) {
     const ShadowCascade& c = s.cascade[i];
     const float u = (lp.x - c.cx) * c.inv_half_extent;
     const float v = (lp.y - c.cy) * c.inv_half_extent;
@@ -347,32 +369,51 @@ TW_FORCEINLINE bool shadow_cascade_lookup(const ShadowFrame& s, u32 i, Vec3 lp, 
     edge = std::max(std::fabs(u), std::fabs(v));
     if (!(edge < limit && z > 0.0f && z < 1.0f)) return false;
     const float o = c.offset * c.inv_half_extent;
-    vis = shadow_pcf<3>(c.depth, s.resolution, u + ln.x * o, v + ln.y * o,
-                        z - ln.z * c.offset * c.inv_range - c.bias);
+    const float su = u + ln.x * o, sv = v + ln.y * o;
+    const float sz = z - ln.z * c.offset * c.inv_range - c.bias;
+    vis = shadow_pcf<3>(c.depth, s.resolution, su, sv, sz);
+    if constexpr (kTint)
+        tint = vis > 0.0f ? transmit_bilinear(s, i, su, sv, sz - c.transmit_bias) : Vec3{1.0f, 1.0f, 1.0f};
     return true;
 }
 
 // Fraction of the key light that reaches `pos` (normal `n`): 1 = fully lit. Picks the finest
 // cascade containing the point and cross-fades into the next one near its border; the last
-// cascade fades out to unshadowed.
-float sun_visibility(const ShadowFrame& s, Vec3 pos, Vec3 n) {
+// cascade fades out to unshadowed. kTint (coloured shadows: transmit_slot set) also gives the
+// per-channel transmittance of the transparent casters in front of the point, cross-faded the
+// same way; a separate instantiation, so the plain lookup is unchanged.
+template <bool kTint>
+TW_FORCEINLINE float sun_visibility_impl(const ShadowFrame& s, Vec3 pos, Vec3 n, Vec3& tint) {
     const Vec3 lp{dot(pos, s.right), dot(pos, s.up), dot(pos, s.fwd)};
     const Vec3 ln{dot(n, s.right), dot(n, s.up), dot(n, s.fwd)};
     const float limit = 1.0f - 10.0f / float(s.resolution); // 5 texels: PCF footprint + normal offset
     const float blend_from = 0.88f * limit;
     for (u32 i = 0; i < s.cascades; ++i) {
         float vis, edge;
-        if (!shadow_cascade_lookup(s, i, lp, ln, limit, vis, edge)) continue;
+        if (!shadow_cascade_lookup<kTint>(s, i, lp, ln, limit, vis, edge, tint)) continue;
         const float t = smoothstep(blend_from, limit, edge);
         if (t > 0.0f) {
             float next = 1.0f, next_edge;
-            if (i + 1 < s.cascades && !shadow_cascade_lookup(s, i + 1, lp, ln, limit, next, next_edge))
+            Vec3 next_tint{1.0f, 1.0f, 1.0f};
+            if (i + 1 < s.cascades &&
+                !shadow_cascade_lookup<kTint>(s, i + 1, lp, ln, limit, next, next_edge, next_tint)) {
                 next = vis;
+                next_tint = tint;
+            }
             vis += (next - vis) * t;
+            if constexpr (kTint) tint = lerp(tint, next_tint, t);
         }
         return vis;
     }
+    tint = {1.0f, 1.0f, 1.0f};
     return 1.0f;
+}
+float sun_visibility(const ShadowFrame& s, Vec3 pos, Vec3 n) {
+    Vec3 unused;
+    return sun_visibility_impl<false>(s, pos, n, unused);
+}
+TW_NOINLINE float sun_visibility_tinted(const ShadowFrame& s, Vec3 pos, Vec3 n, Vec3& tint) {
+    return sun_visibility_impl<true>(s, pos, n, tint);
 }
 
 // Lit fraction of a point light's cube map at light-relative position d: biased away from the
@@ -890,6 +931,34 @@ TW_NOINLINE Vec3 shade_flame(const MaterialDesc& m, const Surface& s, float time
 // Glass (ShadingModel::kGlass): Schlick fresnel reflection of the sky (or uniform surroundings),
 // sharp highlights, light scattered by hazy glass from either side, optional leaded stained-glass
 // quarries. `n` faces the eye. Includes the point lights. Returns emitted light and transmittance.
+// Stained glass (kGlass with param[1] > 0): diamond quarries in the plane of the dominant normal
+// axis, lead between them. The pane's tint and how much lead covers the point, with the cames'
+// edges widened to `footprint` (world units) before they would alias. Plain glass: base, no lead.
+struct StainedGlass {
+    Vec3 tint;
+    float lead;
+};
+TW_FORCEINLINE StainedGlass stained_glass(const MaterialDesc& m, Vec3 pos, Vec3 n, float footprint) {
+    if (!(m.param[1] > 0.0f)) return {m.base, 0.0f};
+    const float ax = std::fabs(n.x), ay = std::fabs(n.y), az = std::fabs(n.z);
+    const float u = ax >= ay && ax >= az ? pos.z : pos.x;
+    const float w = ax >= ay && ax >= az ? pos.y : (az >= ay ? pos.y : pos.z);
+    const float size = m.param[1];
+    const float a = (u + w) / size, b = (u - w) / size;
+    const float fa = fract(a), fb = fract(b);
+    // World distance to the nearest came centre line (a, b change by sqrt(2) / size per unit).
+    const float edge = std::min(std::min(fa, 1.0f - fa), std::min(fb, 1.0f - fb)) * size * 0.70710678f;
+    constexpr float kCame = 0.011f; // half width
+    const float lead = 1.0f - smoothstep(kCame - footprint, kCame + footprint, edge);
+    const u32 h = hash3i(i32(std::floor(a)), i32(std::floor(b)), 9173);
+    constexpr Vec3 kJewels[5] = {{0.78f, 0.07f, 0.05f},
+                                 {0.08f, 0.2f, 0.82f},
+                                 {0.92f, 0.62f, 0.1f},
+                                 {0.1f, 0.58f, 0.2f},
+                                 {0.5f, 0.12f, 0.62f}};
+    return {lerp(m.base, kJewels[h % 5u], m.param[3]) * (0.8f + 0.2f * hash_unit(h >> 8)), lead};
+}
+
 struct GlassShaded {
     Vec3 c, transmit;
 };
@@ -909,29 +978,9 @@ TW_NOINLINE GlassShaded shade_glass(const MaterialDesc& m, const ShadeFrame& f, 
         env = sky_color(f, normalize(r), s.key_dir);
     }
 
-    // Stained glass: diamond quarries in the plane of the dominant normal axis, lead between them.
-    Vec3 tint = m.base;
-    float lead = 0.0f;
-    if (m.param[1] > 0.0f) {
-        const float ax = std::fabs(n.x), ay = std::fabs(n.y), az = std::fabs(n.z);
-        const float u = ax >= ay && ax >= az ? pos.z : pos.x;
-        const float w = ax >= ay && ax >= az ? pos.y : (az >= ay ? pos.y : pos.z);
-        const float size = m.param[1];
-        const float a = (u + w) / size, b = (u - w) / size;
-        const float fa = fract(a), fb = fract(b);
-        // World distance to the nearest came centre line (a, b change by sqrt(2) / size per unit).
-        const float edge = std::min(std::min(fa, 1.0f - fa), std::min(fb, 1.0f - fb)) * size * 0.70710678f;
-        const float footprint = s.dist * 2.0f * f.tan_half_fovy / float(f.height); // one pixel, world
-        constexpr float kCame = 0.011f;                                            // half width
-        lead = 1.0f - smoothstep(kCame - footprint, kCame + footprint, edge);
-        const u32 h = hash3i(i32(std::floor(a)), i32(std::floor(b)), 9173);
-        constexpr Vec3 kJewels[5] = {{0.78f, 0.07f, 0.05f},
-                                     {0.08f, 0.2f, 0.82f},
-                                     {0.92f, 0.62f, 0.1f},
-                                     {0.1f, 0.58f, 0.2f},
-                                     {0.5f, 0.12f, 0.62f}};
-        tint = lerp(m.base, kJewels[h % 5u], m.param[3]) * (0.8f + 0.2f * hash_unit(h >> 8));
-    }
+    const StainedGlass sg = stained_glass(m, pos, n, s.dist * 2.0f * f.tan_half_fovy / float(f.height));
+    const Vec3 tint = sg.tint;
+    const float lead = sg.lead;
 
     // Light reaching the surface: from both sides for the scattering glass, the eye's side only
     // for highlights and for the lead.
@@ -1060,10 +1109,19 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
                              (m.model == ShadingModel::kFoliage && m.param[3] > 0.0f) ||
                              m.model == ShadingModel::kGrass;
     const Vec3 sun_n = lit_through && dot(n, key_dir) < 0.0f ? -n : n;
+    Vec3 key = L.key_color;
     if (f.shadow.cascades != 0 && m.model != ShadingModel::kEmissive && m.model != ShadingModel::kFlame &&
-        (dot(sun_n, key_dir) > sun_from || m.model == ShadingModel::kWater))
-        sun = sun_visibility(f.shadow, pos, sun_n);
-    const Vec3 key = L.key_color * sun;
+        (dot(sun_n, key_dir) > sun_from || m.model == ShadingModel::kWater)) {
+        // Coloured shadows for opaque receivers only: a transparent surface would filter itself.
+        if (f.shadow.transmit_slot != nullptr && !is_transparent(m)) {
+            Vec3 tint;
+            sun = sun_visibility_tinted(f.shadow, pos, sun_n, tint);
+            key = key * tint;
+        } else {
+            sun = sun_visibility(f.shadow, pos, sun_n);
+        }
+    }
+    key = key * sun;
 
     const float n_dot_l = max0(dot(n, key_dir));
     const float n_dot_f = max0(dot(n, fill_dir));
@@ -1394,7 +1452,7 @@ TW_FORCEINLINE bool same_surface(const ShadeFrame& f, const TriSetup& a, const T
 // Returns the colour and adds the number of shading evaluations to `shaded`.
 TW_NOINLINE u32 resolve_edge_pixel(const ShadeFrame& f, const TriSetup* const* chunk_setups,
                                    const PointConsts& pc, const u32 (&ids)[kMaxSamples], i32 px, i32 py,
-                                   const u8* lut, u32& shaded) {
+                                   const Vec3* shaft, const u8* lut, u32& shaded) {
     const SampleGroups<kMaxSamples> g = group_samples<kMaxSamples>(ids);
     u32 cover[kMaxSamples]; // samples of group k and of the groups merged into it (0: merged away)
     for (u32 k = 0; k < g.count; ++k) cover[k] = g.mask[k];
@@ -1417,7 +1475,8 @@ TW_NOINLINE u32 resolve_edge_pixel(const ShadeFrame& f, const TriSetup* const* c
         if (cover[k] == 0) continue;
         float sx, sy;
         sample_centroid<kMaxSamples>(g.mask[k], px, py, sx, sy);
-        const Vec3 c = shade_point<false>(f, chunk_setups, pc, g.id[k], sx, sy, px, py);
+        Vec3 c = shade_point<false>(f, chunk_setups, pc, g.id[k], sx, sy, px, py);
+        if (shaft) c += *shaft;
         acc += tonemap3(c, exposure) * float(std::popcount(cover[k]));
         ++shaded;
     }
@@ -1432,8 +1491,8 @@ TW_NOINLINE u32 resolve_edge_pixel(const ShadeFrame& f, const TriSetup* const* c
 template <u32 kSamples>
 TW_NOINLINE u32 resolve_transparent_pixel(const ShadeFrame& f, const TriSetup* const* chunk_setups,
                                           const PointConsts& pc, const u32 (&ids)[kMaxSamples],
-                                          const FragmentTile& ft, usize li, i32 px, i32 py, const u8* lut,
-                                          u32& shaded) {
+                                          const FragmentTile& ft, usize li, i32 px, i32 py, const Vec3* shaft,
+                                          const u8* lut, u32& shaded) {
     // Opaque surfaces, grouped by triangle as in resolve_edge_pixel.
     const SampleGroups<kSamples> g = group_samples<kSamples>(ids);
     Vec3 opaque[kSamples];
@@ -1473,6 +1532,9 @@ TW_NOINLINE u32 resolve_transparent_pixel(const ShadeFrame& f, const TriSetup* c
             Vec3 c = opaque[g.group_of[s]];
             for (u32 l = count; l-- > 0;)
                 if (through >> l & 1u) c = emit[l] + trans[l] * c;
+            // Light shafts along the whole ray, not dimmed by the fragments (an approximation:
+            // the shafts are only known up to the opaque surface).
+            if (shaft) c += *shaft;
             mapped[s] = tonemap3(c, exposure);
         }
         acc += mapped[s];
@@ -1556,7 +1618,8 @@ void tile_lights(const ShadeFrame& f, const float* const* tile_depth, u32 sample
     }
 }
 
-template <u32 kSamples>
+// kShafts: add Lighting::shafts per pixel (its own instantiation: the plain loop is unchanged).
+template <u32 kSamples, bool kShafts>
 u32 shade_tile_impl(const ShadeFrame& f, const TriSetup* const* chunk_setups,
                     const u32* const* tile_visibility, const float* const* tile_depth,
                     const FragmentTile* fragments, u32* color, u32 stride, i32 tile_x0, i32 tile_y0) {
@@ -1580,20 +1643,28 @@ u32 shade_tile_impl(const ShadeFrame& f, const TriSetup* const* chunk_setups,
                 ids[s] = tile_visibility[s][li];
                 uniform &= ids[s] == ids[0];
             }
+            // Light shafts, upsampled at the depth of sample 0 (one value for the whole pixel).
+            Vec3 shaft{};
+            if constexpr (kShafts) {
+                const float d = tile_depth[0][li];
+                shaft = shafts_at(f.shafts, px, py, d > 0.0f ? f.near_z / d : kAoSky);
+            }
+            const Vec3* shaft_p = kShafts ? &shaft : nullptr;
             if (frag_count && frag_count[li]) {
                 out_row[px] = resolve_transparent_pixel<kSamples>(f, chunk_setups, pc, ids, *fragments, li,
-                                                                  px, py, lut, shaded);
+                                                                  px, py, shaft_p, lut, shaded);
                 continue;
             }
             if constexpr (kSamples > 1) {
                 if (!uniform) {
-                    out_row[px] = resolve_edge_pixel(f, chunk_setups, pc, ids, px, py, lut, shaded);
+                    out_row[px] = resolve_edge_pixel(f, chunk_setups, pc, ids, px, py, shaft_p, lut, shaded);
                     continue;
                 }
             }
             // Interior pixel (always, without MSAA): one evaluation at the centre.
-            const Vec3 c =
+            Vec3 c =
                 shade_point<false>(f, chunk_setups, pc, ids[0], float(px) + 0.5f, float(py) + 0.5f, px, py);
+            if constexpr (kShafts) c += shaft;
             out_row[px] = encode(c, exposure, lut);
             ++shaded;
         }
@@ -1607,10 +1678,40 @@ u32 shade_tile(const ShadeFrame& f, const TriSetup* const* chunk_setups, const u
                const float* const* tile_depth, u32 samples, const FragmentTile* fragments, u32* color,
                u32 stride, i32 tile_x0, i32 tile_y0) {
     TW_ASSERT(samples == 1 || samples == kMaxSamples);
-    return samples == 1 ? shade_tile_impl<1>(f, chunk_setups, tile_visibility, tile_depth, fragments, color,
-                                             stride, tile_x0, tile_y0)
-                        : shade_tile_impl<kMaxSamples>(f, chunk_setups, tile_visibility, tile_depth,
-                                                       fragments, color, stride, tile_x0, tile_y0);
+    const bool shafts = f.shafts.rgb[0] != nullptr;
+    auto run = [&]<u32 kSamples, bool kShafts>() {
+        return shade_tile_impl<kSamples, kShafts>(f, chunk_setups, tile_visibility, tile_depth, fragments,
+                                                  color, stride, tile_x0, tile_y0);
+    };
+    if (samples == 1) return shafts ? run.operator()<1, true>() : run.operator()<1, false>();
+    return shafts ? run.operator()<kMaxSamples, true>() : run.operator()<kMaxSamples, false>();
+}
+
+Vec3 shadow_transmittance(const MaterialDesc& m, Vec3 pos, Vec3 n, Vec3 key_dir, float footprint) {
+    const Vec3 one{1.0f, 1.0f, 1.0f};
+    if (m.blend == Blend::kAdditive) return one;
+    const float ndl = std::fabs(dot(n, key_dir)); // either side: the light passes through
+    if (m.model == ShadingModel::kGlass) {
+        // What shade_glass transmits, seen from the light: fresnel at the light's angle, the
+        // pane's tint, nothing through the lead. Haze scatters light out of the beam, but about
+        // half of it still lands nearby (softly), so it dims the pool by half as much.
+        const float k = 1.0f - ndl;
+        const float k2 = k * k;
+        const float fres = m.param[0] + (1.0f - m.param[0]) * (k2 * k2 * k);
+        const StainedGlass sg = stained_glass(m, pos, n, footprint);
+        return sg.tint * ((1.0f - fres) * (1.0f - 0.5f * m.param[2]) * (1.0f - sg.lead));
+    }
+    // As the fragment coverage in shade_point, at the light's angle instead of the eye's.
+    float a = m.opacity;
+    Vec3 tint = one;
+    if (m.model == ShadingModel::kEmissive) {
+        a *= 0.3f + 0.7f * ndl;
+    } else if (m.model == ShadingModel::kCrystal) {
+        const float rb = 1.0f - ndl;
+        a += (1.0f - a) * (rb * rb);
+        tint = m.base * (1.0f / std::max({m.base.x, m.base.y, m.base.z, 1e-6f}));
+    }
+    return tint * (1.0f - a);
 }
 
 } // namespace tw

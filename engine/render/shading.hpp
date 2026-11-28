@@ -159,6 +159,12 @@ struct ShadowSettings {
     // Pushed away, a lit surface self-shadows only within this distance of its own far side
     // (sharp crests, very thin casters), which is cheaper than leaking at every contact.
     float depth_bias = 0.5f; // in texels of the cascade
+    // Coloured shadows: transparent casters (MaterialDesc::blend, no shadow_mesh) filter the key
+    // light instead of casting nothing. Per sun-cascade texel the pass keeps the product of their
+    // transmittance (shadow_transmittance: stained glass throws its pane colours) and the depth of
+    // the one nearest the light; receivers behind that depth get the key light times the product.
+    // Point-light cube maps ignore transparent casters either way.
+    bool transmit = false;
 
     // Point lights with PointLight::casts_shadows get a cube map: six 90-degree perspective
     // faces around the light, rendered like the cascades (back faces only, depth only).
@@ -166,6 +172,23 @@ struct ShadowSettings {
     float point_near = 0.05f;         // casters nearer to the light than this are clipped
     float point_normal_offset = 1.5f; // in texels at the receiver's distance
     float point_depth_bias = 1.0f;    // in texels at the receiver's distance, away from the light
+};
+
+// Light shafts: the key light scattered towards the eye by the air, ray-marched through the sun
+// shadow cascades (and their coloured transmittance), so shadowed air stays dark and light
+// through a window shows as a beam. Half resolution, then a depth-aware blur and upsample, like
+// SSAO (render/shafts.hpp). Needs sun shadows; added to the shaded colour before the tonemap.
+struct ShaftSettings {
+    float density = 0.0f;       // scattering per world unit; 0 disables shafts
+    float anisotropy = 0.6f;    // Henyey-Greenstein g: > 0 scatters forward (bright towards the light)
+    float max_distance = 40.0f; // march length cap along each view ray
+    u32 steps = 24;             // march steps per ray (offset per texel over a 4x4 pattern)
+    // Optional dusty volume: the air inside the world box [volume_min, volume_max] scatters with
+    // `density`, the air outside it with density * outside (a smoky hall with clear night air
+    // around it). The default box covers everything.
+    Vec3 volume_min{-1e30f, -1e30f, -1e30f};
+    Vec3 volume_max{1e30f, 1e30f, 1e30f};
+    float outside = 1.0f;
 };
 
 // Cube map faces in the order +X, -X, +Y, -Y, +Z, -Z: right, up and forward axes, built like
@@ -247,6 +270,7 @@ struct Lighting {
 
     ShadowSettings shadow;
     AoSettings ao;
+    ShaftSettings shafts;
 
     // Material table indexed by MeshInstance::material. Empty -> default_materials().
     // The scene owns the storage; it must outlive the render call.
@@ -262,6 +286,7 @@ struct ShadowCascade {
     float d_far = 0, inv_range = 1;
     float offset = 0;             // normal offset, world units
     float bias = 0;               // depth bias away from the light, depth units
+    float transmit_bias = 0;      // receivers this far behind a transparent caster get its tint
     const float* depth = nullptr; // resolution^2 texels, tiled block-linear like Framebuffer depth
 };
 
@@ -270,6 +295,12 @@ struct ShadowFrame {
     u32 resolution = 0;
     Vec3 right, up, fwd; // light basis; fwd is the direction the light travels
     ShadowCascade cascade[kMaxShadowCascades];
+
+    // Coloured shadows (ShadowSettings::transmit). Cascade tiles that transparent casters touch
+    // get a slot of kTilePixels texels in four planes: the depth of the caster nearest the light
+    // (0: none), then the product of all their transmittances, r, g, b. nullptr: none this frame.
+    const u32* transmit_slot = nullptr; // [cascade][tile of the cascade] -> slot, or kNoTransmit
+    const float* transmit = nullptr;    // [slot][4][kTilePixels], block-linear like depth
 
     // Point-light cube maps. Faces cover slightly more than 90 degrees: face NDC is scaled by
     // point_scale < 1, which leaves a border of texels for the filter at the cube edges.
@@ -280,6 +311,25 @@ struct ShadowFrame {
     const float* point_depth[kMaxPointLights] = {}; // 6 faces * res^2, tiled; nullptr: unshadowed
 };
 
+inline constexpr u32 kNoTransmit = 0xFFFFFFFFu;
+
+// Transmittance of the key light at texel (x, y) of cascade c for a receiver at map depth z
+// (reverse: larger is nearer the light): 1 unless a transparent caster lies nearer the light.
+inline Vec3 transmit_texel(const ShadowFrame& s, u32 c, u32 x, u32 y, float z) {
+    const u32 tiles_x = s.resolution / kTileSize;
+    const u32 slot = s.transmit_slot[(c * tiles_x + y / kTileSize) * tiles_x + x / kTileSize];
+    if (slot == kNoTransmit) return {1.0f, 1.0f, 1.0f};
+    const float* t = s.transmit + usize(slot) * 4 * kTilePixels;
+    const u32 i = tile_local_index(x % kTileSize, y % kTileSize);
+    if (!(z < t[i])) return {1.0f, 1.0f, 1.0f};
+    return {t[kTilePixels + i], t[2 * kTilePixels + i], t[3 * kTilePixels + i]};
+}
+
+// Fraction of the key light, per channel, that a transparent caster of material m lets through at
+// world position pos (geometric normal n, light direction key_dir). `footprint` is the world
+// size of a shadow texel, so stained glass's lead cames widen before they alias. kAdditive: 1.
+Vec3 shadow_transmittance(const MaterialDesc& m, Vec3 pos, Vec3 n, Vec3 key_dir, float footprint);
+
 // Filtered ambient occlusion as the shading pass reads it: half resolution, linear rows of
 // `stride` floats; texel (hx, hy) belongs to pixel (2 hx, 2 hy). view_depth is the distance along
 // the view axis per texel (kAoSky for background), used to keep upsampling from bleeding across
@@ -287,6 +337,14 @@ struct ShadowFrame {
 inline constexpr float kAoSky = 1e20f;
 struct AoView {
     const float* ao = nullptr; // nullptr: AO off
+    const float* view_depth = nullptr;
+    u32 stride = 0, width = 0, height = 0;
+};
+
+// Filtered light shafts as the shading pass reads them: half resolution like AoView, linear
+// radiance per channel (r, g, b planes), view_depth as for AO (kAoSky for background).
+struct ShaftView {
+    const float* rgb[3] = {}; // nullptr: shafts off
     const float* view_depth = nullptr;
     u32 stride = 0, width = 0, height = 0;
 };
@@ -302,6 +360,7 @@ struct ShadeFrame {
     float near_z = 0.05f; // depth plane value d is view depth near_z / d (reverse-Z, infinite far)
     u32 width = 0, height = 0;
     AoView ao;
+    ShaftView shafts;
 };
 
 // Two-level triangle id stored in the visibility buffer: (setup chunk, index within chunk).

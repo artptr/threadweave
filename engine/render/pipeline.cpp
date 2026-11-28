@@ -3,6 +3,7 @@
 #include "core/assert.hpp"
 #include "core/timer.hpp"
 #include "jobs/job_system.hpp"
+#include "render/shafts.hpp"
 
 #include <algorithm>
 
@@ -12,6 +13,8 @@ namespace {
 
 constexpr u32 kVertexGrain = 4096;
 constexpr u32 kNoSlot = 0xFFFFFFFFu;
+// Per-tile CPU times: raster, shade, AO, shafts.
+constexpr u32 kTileTimes = 4;
 constexpr u32 kMinTriangleGrain = 512;
 
 // Vertex transform over SoA streams. Plain fixed-shape loop with restrict pointers: the
@@ -113,6 +116,8 @@ void Pipeline::render(std::span<const MeshInstance> instances, const Camera& cam
     TW_CHECK(ss.cascades <= kMaxShadowCascades);
     TW_CHECK(lighting.point_count <= kMaxPointLights);
     shadow_.cascades = 0;
+    shadow_.transmit_slot = nullptr;
+    shadow_.transmit = nullptr;
     if (ss.cascades > 0) fit_shadow_cascades(ss, lighting.key_dir, camera, aspect);
     layout_shadow_maps(ss, lighting);
     const bool shadows = shadow_tiles_ > 0;
@@ -120,13 +125,14 @@ void Pipeline::render(std::span<const MeshInstance> instances, const Camera& cam
     const std::span<const MaterialDesc> materials =
         lighting.materials.empty() ? default_materials() : lighting.materials;
     Stopwatch sw;
-    transform(instances, materials, view_proj);
+    transform(instances, materials, view_proj, ss.transmit && shadow_.cascades > 0);
     stats_.transform_ms = sw.elapsed_ms();
 
     if (shadows) {
         sw.reset();
         shadow_setup_and_bin(lighting);
-        shadow_raster();
+        assign_transmit_slots();
+        shadow_raster(materials, normalize(lighting.key_dir));
         stats_.shadow_ms = sw.elapsed_ms();
     }
 
@@ -155,14 +161,16 @@ void Pipeline::render(std::span<const MeshInstance> instances, const Camera& cam
 }
 
 void Pipeline::transform(std::span<const MeshInstance> instances, std::span<const MaterialDesc> materials,
-                         const Mat4& view_proj) {
+                         const Mat4& view_proj, bool transmit) {
     const bool light_space = shadow_.cascades > 0;
     ranges_.clear();
     any_transparent_ = false;
+    any_transmit_ = false;
     u32 vertices = 0, triangles = 0;
-    auto add_range = [&](const Mesh* mesh, u32 instance, bool casts, bool transparent, bool cull) {
+    auto add_range = [&](const Mesh* mesh, u32 instance, bool casts, bool transparent, bool cull,
+                         bool transmits) {
         ranges_.push_back({vertices, triangles, triangles + mesh->triangle_count(), mesh, instance,
-                           instances[instance].material, casts, transparent, cull});
+                           instances[instance].material, casts, transparent, cull, transmits});
         vertices += mesh->vertex_count();
         triangles += mesh->triangle_count();
     };
@@ -173,14 +181,18 @@ void Pipeline::transform(std::span<const MeshInstance> instances, std::span<cons
         const MaterialDesc& m = materials[inst.material];
         const bool transparent = is_transparent(m);
         any_transparent_ |= transparent;
+        // Coloured shadows: a transparent instance without a proxy filters the sun instead.
+        const bool transmits =
+            transmit && transparent && m.blend != Blend::kAdditive && inst.casts_shadow && !inst.shadow_mesh;
+        any_transmit_ |= transmits;
         add_range(inst.mesh, i, inst.casts_shadow && !inst.shadow_mesh && !transparent, transparent,
-                  !m.two_sided);
+                  !m.two_sided, transmits);
     }
     stats_.triangles_in = triangles; // the main view draws only these; proxies follow
     if (shadow_tiles_ > 0)
         for (u32 i = 0; i < instances.size(); ++i)
             if (instances[i].shadow_mesh && instances[i].casts_shadow)
-                add_range(instances[i].shadow_mesh, i, true, false, true);
+                add_range(instances[i].shadow_mesh, i, true, false, true, false);
     shadow_triangles_in_ = triangles;
 
     for (AlignedArray<float>* s : {&cx_, &cy_, &cz_, &cw_, &wx_, &wy_, &wz_, &nx_, &ny_, &nz_})
@@ -225,7 +237,8 @@ void Pipeline::transform(std::span<const MeshInstance> instances, std::span<cons
                 if (seg.range < main_ranges)
                     seg.outcodes = vertex_outcodes(base + seg.begin, base + seg.end, cx_.data(), cy_.data(),
                                                    cz_.data(), cw_.data(), outcode_.data());
-                if (light_space && range.casts) // only casting ranges are read by the shadow setup
+                // Only casting ranges are read by the shadow setup.
+                if (light_space && (range.casts || range.transmits))
                     light_space_range(shadow_.right, shadow_.up, shadow_.fwd, base + seg.begin,
                                       base + seg.end, wx_.data(), wy_.data(), wz_.data(), lx_.data(),
                                       ly_.data(), ld_.data());
@@ -385,6 +398,9 @@ void Pipeline::fit_shadow_cascades(const ShadowSettings& ss, Vec3 key_dir, const
         c.inv_range = 1.0f / (c.d_far - d_near);
         c.offset = ss.normal_offset * texel;
         c.bias = ss.depth_bias * texel * c.inv_range;
+        // A receiver takes a transparent caster's tint only from two texels behind it on: the
+        // caster (glass in a window) does not tint itself or what it touches on the light's side.
+        c.transmit_bias = 2.0f * texel * c.inv_range;
         near = far;
     }
     sf.cascades = ss.cascades;
@@ -456,6 +472,15 @@ void Pipeline::shadow_setup_and_bin(const Lighting& lighting) {
     if (shadow_bins_.size() < usize(shadow_chunks_) * tiles)
         shadow_bins_.resize(usize(shadow_chunks_) * tiles);
     shadow_ptrs_.resize(shadow_chunks_);
+    // The sun's cascades come first in the shadow tile space.
+    sun_tiles_ = 0;
+    for (u32 c = 0; c < cascades; ++c) sun_tiles_ += shadow_maps_[c].tiles_x * shadow_maps_[c].tiles_x;
+    const bool transmit = any_transmit_ && cascades > 0;
+    if (transmit) {
+        if (transmit_setups_.size() < shadow_chunks_) transmit_setups_.resize(shadow_chunks_);
+        if (transmit_bins_.size() < usize(shadow_chunks_) * sun_tiles_)
+            transmit_bins_.resize(usize(shadow_chunks_) * sun_tiles_);
+    }
 
     // Map-space parameters per cascade, as locals (read for every triangle).
     float cx[kMaxShadowCascades], cy[kMaxShadowCascades], half[kMaxShadowCascades];
@@ -496,6 +521,21 @@ void Pipeline::shadow_setup_and_bin(const Lighting& lighting) {
         std::vector<u32>* bins = &shadow_bins_[usize(chunk) * tiles];
         for (u32 t = 0; t < tiles; ++t) bins[t].clear();
 
+        AlignedArray<TransmitSetup>* tsetups = transmit ? &transmit_setups_[chunk] : nullptr;
+        std::vector<u32>* tbins = transmit ? &transmit_bins_[usize(chunk) * sun_tiles_] : nullptr;
+        if (transmit) {
+            tsetups->resize(0);
+            for (u32 t = 0; t < sun_tiles_; ++t) tbins[t].clear();
+        }
+        auto emit_transmit = [&](const DepthSetup& ts, u32 cascade, Vec3 n, u32 material) {
+            const usize k = tsetups->size();
+            if (k == tsetups->capacity()) tsetups->reserve(2 * k + kMaxClippedTriangles);
+            tsetups->resize(k + 1);
+            (*tsetups)[k] = {ts, n, material};
+            const ShadowMapInfo& info = shadow_maps_[cascade];
+            bin_setup(ts, u32(k), tbins + info.first_tile, info.tiles_x, 0);
+        };
+
         auto emit = [&](const DepthSetup& ts, u32 map) {
             if (count == capacity) { // grows only while the scene does
                 setups.resize(count);
@@ -516,12 +556,44 @@ void Pipeline::shadow_setup_and_bin(const Lighting& lighting) {
         for (u32 tri = begin; tri < end; ++tri) {
             while (ranges_[inst].end_triangle <= tri) ++inst;
             const InstanceRange& range = ranges_[inst];
-            if (!range.casts) { // a proxy casts for this instance
+            if (!range.casts && !range.transmits) { // a proxy casts for this instance, or none
                 tri = std::min(end, range.end_triangle) - 1;
                 continue;
             }
             const u32* idx = range.mesh->indices.data() + usize(tri - range.first_triangle) * 3;
             const u32 base = range.first_vertex;
+            if (range.transmits) {
+                // Coloured shadows, sun cascades only. One layer per surface the light crosses:
+                // the faces turned towards the light (vertex order kept), or both sides of a
+                // two-sided surface (a pane of glass).
+                const u32 ti[3] = {base + idx[0], base + idx[1], base + idx[2]};
+                const float x[3] = {lx_[ti[0]], lx_[ti[1]], lx_[ti[2]]};
+                const float y[3] = {ly_[ti[0]], ly_[ti[1]], ly_[ti[2]]};
+                const float d[3] = {ld_[ti[0]], ld_[ti[1]], ld_[ti[2]]};
+                const float facing = (x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0]);
+                if (range.cull && !(facing > 0.0f)) continue;
+                const Vec3 p0{wx_[ti[0]], wy_[ti[0]], wz_[ti[0]]};
+                const Vec3 n = normalize(cross(Vec3{wx_[ti[1]], wy_[ti[1]], wz_[ti[1]]} - p0,
+                                               Vec3{wx_[ti[2]], wy_[ti[2]], wz_[ti[2]]} - p0));
+                const float x0 = min3(x[0], x[1], x[2]), x1 = max3(x[0], x[1], x[2]);
+                const float y0 = min3(y[0], y[1], y[2]), y1 = max3(y[0], y[1], y[2]);
+                const float d0 = min3(d[0], d[1], d[2]);
+                for (u32 c = 0; c < cascades; ++c) {
+                    if (x1 < cx[c] - half[c] || x0 > cx[c] + half[c] || y1 < cy[c] - half[c] ||
+                        y0 > cy[c] + half[c] || d0 > d_far[c])
+                        continue;
+                    ClipVertex v[3];
+                    for (int k = 0; k < 3; ++k)
+                        v[k] = {(x[k] - cx[c]) * inv_half[c],
+                                (y[k] - cy[c]) * inv_half[c],
+                                std::min((d_far[c] - d[k]) * inv_range[c], 1.0f),
+                                1.0f,
+                                {}};
+                    const int ns = clip_and_setup_depth_ortho(v, sun_vp, range.cull, clipped);
+                    for (int k = 0; k < ns; ++k) emit_transmit(clipped[k], c, n, range.material);
+                }
+                continue;
+            }
             // Vertices 1 and 2 swapped: faces turned away from the light become "front" faces,
             // so back-face culling keeps exactly the faces turned away from the light.
             const u32 vi[3] = {base + idx[0], base + idx[2], base + idx[1]};
@@ -627,11 +699,32 @@ void Pipeline::shadow_setup_and_bin(const Lighting& lighting) {
         stats_.shadow_triangles += static_cast<u32>(shadow_setups_[c].size());
 }
 
-void Pipeline::shadow_raster() {
+void Pipeline::assign_transmit_slots() {
+    // Transmittance planes only for the sun tiles that transparent casters touch.
+    transmit_slots_ = 0;
+    transmit_slot_.resize(sun_tiles_);
+    const bool transmit = any_transmit_ && shadow_.cascades > 0;
+    for (u32 t = 0; t < sun_tiles_; ++t) {
+        bool any = false;
+        for (u32 c = 0; c < shadow_chunks_ && transmit && !any; ++c)
+            any = !transmit_bins_[usize(c) * sun_tiles_ + t].empty();
+        transmit_slot_[t] = any ? transmit_slots_++ : kNoTransmit;
+    }
+    stats_.transmit_tiles = transmit_slots_;
+    transmit_.resize(usize(transmit_slots_) * 4 * kTilePixels);
+    if (transmit_slots_ > 0) {
+        shadow_.transmit_slot = transmit_slot_.data();
+        shadow_.transmit = transmit_.data();
+    }
+}
+
+void Pipeline::shadow_raster(std::span<const MaterialDesc> materials, Vec3 key_dir) {
     const u32 tiles = shadow_tiles_;
+    const ShadowFrame& sf = shadow_;
     // Depth-only max is order independent, but bins are still walked in chunk order.
     jobs_.parallel_for(tiles, 1, [&](u32, u32 tile, u32) {
-        const ShadowMapInfo& info = shadow_maps_[shadow_tile_map_[tile]];
+        const u32 map = shadow_tile_map_[tile];
+        const ShadowMapInfo& info = shadow_maps_[map];
         const u32 local = tile - info.first_tile;
         const i32 x0 = i32(local % info.tiles_x * kTileSize);
         const i32 y0 = i32(local / info.tiles_x * kTileSize);
@@ -642,6 +735,50 @@ void Pipeline::shadow_raster() {
             for (const u32 l : shadow_bins_[usize(c) * tiles + tile])
                 raster_depth_in_tile(setups[l], x0, y0, depth);
         }
+
+        // Coloured shadows: the product of the transmittances of every transparent caster over a
+        // texel (in chunk order, so the rounding does not depend on the threads), and the depth of
+        // the one nearest the light (a max: order independent).
+        const u32 slot = tile < sun_tiles_ ? transmit_slot_[tile] : kNoTransmit;
+        if (slot == kNoTransmit) return;
+        float* td = transmit_.data() + usize(slot) * 4 * kTilePixels;
+        float* tr = td + kTilePixels;
+        float* tg = tr + kTilePixels;
+        float* tb = tg + kTilePixels;
+        std::fill_n(td, kTilePixels, 0.0f);
+        std::fill_n(tr, 3 * kTilePixels, 1.0f);
+        const ShadowCascade& sc = sf.cascade[map];
+        const float half = 0.5f * float(info.res);
+        const float extent = 1.0f / sc.inv_half_extent, range = 1.0f / sc.inv_range;
+        const float footprint = 2.0f * extent / float(info.res); // one texel, world units
+        alignas(64) u8 cover[kTilePixels] = {};
+        alignas(64) float zc[kTilePixels];
+        for (u32 c = 0; c < shadow_chunks_; ++c) {
+            const TransmitSetup* setups = transmit_setups_[c].data();
+            for (const u32 l : transmit_bins_[usize(c) * sun_tiles_ + tile]) {
+                const TransmitSetup& ts = setups[l];
+                raster_cover_in_tile(ts.ds, x0, y0, cover, zc);
+                const MaterialDesc& m = materials[ts.material];
+                const i32 ya = std::max(ts.ds.min_y, y0), yb = std::min(ts.ds.max_y, y0 + i32(kTileSize) - 1);
+                const i32 xa = std::max(ts.ds.min_x, x0), xb = std::min(ts.ds.max_x, x0 + i32(kTileSize) - 1);
+                for (i32 y = ya; y <= yb; ++y)
+                    for (i32 x = xa; x <= xb; ++x) {
+                        const u32 i = tile_local_index(u32(x - x0), u32(y - y0));
+                        if (!cover[i]) continue;
+                        cover[i] = 0;
+                        // The texel's centre in light space, then in the world.
+                        const float z = zc[i];
+                        const float u = (float(x) + 0.5f) / half - 1.0f, v = 1.0f - (float(y) + 0.5f) / half;
+                        const Vec3 pos = sf.right * (sc.cx + u * extent) + sf.up * (sc.cy + v * extent) +
+                                         sf.fwd * (sc.d_far - z * range);
+                        const Vec3 t = shadow_transmittance(m, pos, ts.n, key_dir, footprint);
+                        tr[i] *= t.x;
+                        tg[i] *= t.y;
+                        tb[i] *= t.z;
+                        td[i] = std::max(td[i], z);
+                    }
+            }
+        }
     });
 }
 
@@ -651,7 +788,7 @@ void Pipeline::raster_and_shade(Framebuffer& fb, ShadeFrame& shade) {
     const u32 stride = fb.stride();
     const u32 samples = fb.samples();
     u32* color = fb.color();
-    tile_cpu_ms_.resize(usize(tiles) * 3);
+    tile_cpu_ms_.resize(usize(tiles) * kTileTimes);
     tile_shaded_.resize(tiles);
     tile_fragments_.resize(tiles);
     double* tile_cpu_ms = tile_cpu_ms_.data();
@@ -705,7 +842,7 @@ void Pipeline::raster_and_shade(Framebuffer& fb, ShadeFrame& shade) {
             for (u32 i = 0; i < kTilePixels; ++i) fragments += ft.count[i];
         }
         tile_fragments[tile] = fragments;
-        tile_cpu_ms[usize(tile) * 3] = sw.elapsed_ms();
+        tile_cpu_ms[usize(tile) * kTileTimes] = sw.elapsed_ms();
     };
     auto shade_one = [&](u32 tile) {
         const u32* vis[kMaxSamples];
@@ -721,23 +858,33 @@ void Pipeline::raster_and_shade(Framebuffer& fb, ShadeFrame& shade) {
         tile_shaded[tile] =
             shade_tile(shade, chunk_ptrs_.data(), vis, depth, samples, slot != kNoSlot ? &ft : nullptr, color,
                        stride, i32(tile % tiles_x * kTileSize), i32(tile / tiles_x * kTileSize));
-        tile_cpu_ms[usize(tile) * 3 + 1] = sw.elapsed_ms();
+        tile_cpu_ms[usize(tile) * kTileTimes + 1] = sw.elapsed_ms();
     };
 
     const AoSettings& aos = shade.lighting.ao;
-    if (!(aos.radius > 0.0f)) {
+    const bool ao_on = aos.radius > 0.0f;
+    const bool shafts_on = shade.lighting.shafts.density > 0.0f && shade.shadow.cascades > 0;
+    shade.ao = ao_view_ = {};
+    shade.shafts = {};
+    if (!ao_on && !shafts_on) {
         // One job per tile does both: its depth and visibility are still in cache for shading.
-        shade.ao = ao_view_ = {};
         jobs_.parallel_for(tiles, 1, [&](u32, u32 tile, u32) {
             raster_tile(tile);
             shade_one(tile);
-            tile_cpu_ms[usize(tile) * 3 + 2] = 0.0;
+            tile_cpu_ms[usize(tile) * kTileTimes + 2] = 0.0;
+            tile_cpu_ms[usize(tile) * kTileTimes + 3] = 0.0;
         });
     } else {
-        // SSAO samples depth across tile borders: every tile must be rasterized before any AO
-        // texel is computed, and every raw texel before the blur reads its neighbourhood.
-        jobs_.parallel_for(tiles, 1, [&](u32, u32 tile, u32) { raster_tile(tile); });
-
+        // SSAO and the shafts read depth across tile borders: every tile must be rasterized before
+        // any of their texels is computed, and every raw texel before a blur reads its
+        // neighbourhood.
+        jobs_.parallel_for(tiles, 1, [&](u32, u32 tile, u32) {
+            raster_tile(tile);
+            tile_cpu_ms[usize(tile) * kTileTimes + 2] = 0.0;
+            tile_cpu_ms[usize(tile) * kTileTimes + 3] = 0.0;
+        });
+    }
+    if (ao_on) {
         Stopwatch ao_sw;
         AoFrame ao;
         ao.settings = aos;
@@ -764,23 +911,70 @@ void Pipeline::raster_and_shade(Framebuffer& fb, ShadeFrame& shade) {
         jobs_.parallel_for(tiles, 1, [&](u32, u32 tile, u32) {
             Stopwatch sw;
             ssao_tile(ao, chunk_ptrs_.data(), tile);
-            tile_cpu_ms[usize(tile) * 3 + 2] = sw.elapsed_ms();
+            tile_cpu_ms[usize(tile) * kTileTimes + 2] = sw.elapsed_ms();
         });
         jobs_.parallel_for(tiles, 1, [&](u32, u32 tile, u32) {
             Stopwatch sw;
             ssao_blur_tile(ao, tile);
-            tile_cpu_ms[usize(tile) * 3 + 2] += sw.elapsed_ms();
+            tile_cpu_ms[usize(tile) * kTileTimes + 2] += sw.elapsed_ms();
         });
         stats_.ao_ms = ao_sw.elapsed_ms();
 
         shade.ao = ao_view_ = {ao.ao, ao.view_depth, ao.stride, ao.half_width, ao.half_height};
-        jobs_.parallel_for(tiles, 1, [&](u32, u32 tile, u32) { shade_one(tile); });
     }
+    if (shafts_on) {
+        Stopwatch shafts_sw;
+        ShaftFrame sh;
+        sh.settings = shade.lighting.shafts;
+        sh.shadow = &shade.shadow;
+        sh.key_dir = normalize(shade.lighting.key_dir);
+        sh.key_color = shade.lighting.key_color;
+        sh.fog_density = shade.lighting.fog_density;
+        sh.camera_pos = shade.camera_pos;
+        sh.cam_right = shade.cam_right;
+        sh.cam_up = shade.cam_up;
+        sh.cam_forward = shade.cam_forward;
+        sh.near_z = shade.near_z;
+        sh.tan_half_fovy = shade.tan_half_fovy;
+        sh.aspect = shade.aspect;
+        sh.width = fb.width();
+        sh.height = fb.height();
+        sh.tiles_x = tiles_x;
+        sh.depth = fb.depth();
+        sh.stride = stride / 2;
+        sh.half_width = (fb.width() + 1) / 2;
+        sh.half_height = (fb.height() + 1) / 2;
+        const usize texels = usize(sh.stride) * (fb.padded_height() / 2);
+        for (int c = 0; c < 3; ++c) {
+            shaft_raw_[c].resize(texels);
+            shaft_[c].resize(texels);
+            sh.raw[c] = shaft_raw_[c].data();
+            sh.out[c] = shaft_[c].data();
+        }
+        shaft_depth_.resize(texels);
+        sh.view_depth = shaft_depth_.data();
+
+        jobs_.parallel_for(tiles, 1, [&](u32, u32 tile, u32) {
+            Stopwatch sw;
+            shafts_tile(sh, tile);
+            tile_cpu_ms[usize(tile) * kTileTimes + 3] = sw.elapsed_ms();
+        });
+        jobs_.parallel_for(tiles, 1, [&](u32, u32 tile, u32) {
+            Stopwatch sw;
+            shafts_blur_tile(sh, tile);
+            tile_cpu_ms[usize(tile) * kTileTimes + 3] += sw.elapsed_ms();
+        });
+        stats_.shafts_ms = shafts_sw.elapsed_ms();
+        shade.shafts = {
+            {sh.out[0], sh.out[1], sh.out[2]}, sh.view_depth, sh.stride, sh.half_width, sh.half_height};
+    }
+    if (ao_on || shafts_on) jobs_.parallel_for(tiles, 1, [&](u32, u32 tile, u32) { shade_one(tile); });
 
     for (u32 t = 0; t < tiles; ++t) {
-        stats_.raster_cpu_ms += tile_cpu_ms[usize(t) * 3];
-        stats_.shade_cpu_ms += tile_cpu_ms[usize(t) * 3 + 1];
-        stats_.ao_cpu_ms += tile_cpu_ms[usize(t) * 3 + 2];
+        stats_.raster_cpu_ms += tile_cpu_ms[usize(t) * kTileTimes];
+        stats_.shade_cpu_ms += tile_cpu_ms[usize(t) * kTileTimes + 1];
+        stats_.ao_cpu_ms += tile_cpu_ms[usize(t) * kTileTimes + 2];
+        stats_.shafts_cpu_ms += tile_cpu_ms[usize(t) * kTileTimes + 3];
         stats_.shaded_points += tile_shaded[t];
         stats_.fragments += tile_fragments[t];
     }

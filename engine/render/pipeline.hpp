@@ -40,8 +40,9 @@ struct FrameStats {
     double transform_ms = 0, setup_ms = 0, raster_ms = 0, total_ms = 0; // wall clock
     double shadow_ms = 0; // wall clock: shadow map setup + raster (sun cascades + point cubes)
     double ao_ms = 0;     // wall clock: SSAO passes (part of raster_ms; 0 when AO is off)
+    double shafts_ms = 0; // wall clock: light shaft passes (part of raster_ms; 0 when off)
     // CPU time summed over all tile jobs (all threads); splits raster_ms into its parts.
-    double raster_cpu_ms = 0, ao_cpu_ms = 0, shade_cpu_ms = 0;
+    double raster_cpu_ms = 0, ao_cpu_ms = 0, shade_cpu_ms = 0, shafts_cpu_ms = 0;
     u32 triangles_in = 0;    // submitted
     u32 triangles_setup = 0; // survived culling/clipping (after fan split)
     u32 setup_chunks = 0;
@@ -52,6 +53,7 @@ struct FrameStats {
     u32 shaded_points = 0;
     u32 transparent_tiles = 0; // tiles with transparent triangles binned
     u32 fragments = 0;         // transparent fragments kept (and shaded) over all pixels
+    u32 transmit_tiles = 0;    // sun shadow tiles with coloured transmittance (ShadowSettings::transmit)
 };
 
 // Sort-middle tiled renderer:
@@ -70,7 +72,9 @@ struct FrameStats {
 //                  fragments in front of the opaque surface; shading composites them back to front.
 // When Lighting::shadow enables it, a shadow pass runs between 1 and 2: the same setup/bin and
 // tiled raster, depth only, into one orthographic map per sun cascade and a cube map (six
-// perspective faces) per shadowed point light (see ShadowSettings).
+// perspective faces) per shadowed point light (see ShadowSettings). With ShadowSettings::transmit
+// transparent casters also fill per-texel colour transmittance of the sun cascades they touch.
+// Lighting::shafts adds two half-resolution passes after the raster (march, blur), like SSAO.
 class Pipeline {
 public:
     explicit Pipeline(JobSystem& jobs) : jobs_(jobs) {}
@@ -94,13 +98,14 @@ private:
         bool casts;       // rendered into shadow maps (false when a proxy casts instead, or transparent)
         bool transparent; // binned into transparent_bins_
         bool cull;        // back faces are culled (not two-sided)
+        bool transmits;   // a transparent caster of coloured sun shadows (ShadowSettings::transmit)
         // Main view: every vertex lies outside one and the same frustum plane, so every triangle
         // fails clip_and_setup's trivial reject. Setup skips the range (same result, no gathers).
         bool offscreen = false;
     };
 
     void transform(std::span<const MeshInstance> instances, std::span<const MaterialDesc> materials,
-                   const Mat4& view_proj);
+                   const Mat4& view_proj, bool transmit);
     u32 triangle_grain(u32 triangles) const;
     void assign_fragment_slots(u32 tiles);
     FragmentTile fragment_tile(u32 slot);
@@ -108,7 +113,8 @@ private:
                              float aspect);
     void layout_shadow_maps(const ShadowSettings& settings, const Lighting& lighting);
     void shadow_setup_and_bin(const Lighting& lighting);
-    void shadow_raster();
+    void assign_transmit_slots();
+    void shadow_raster(std::span<const MaterialDesc> materials, Vec3 key_dir);
     void setup_and_bin(const Viewport& vp, u32 tiles_x, u32 tiles);
     void raster_and_shade(Framebuffer& fb, ShadeFrame& shade);
 
@@ -147,7 +153,7 @@ private:
     AlignedArray<u32> frag_id_;        // [slot][kMaxFragments][kTilePixels]
     AlignedArray<u8> frag_mask_;       // [slot][kMaxFragments][kTilePixels]
     AlignedArray<u32> tile_fragments_; // [tile] -> fragments kept
-    AlignedArray<double> tile_cpu_ms_; // [tile * 3 + {0: raster, 1: shade, 2: ao}]
+    AlignedArray<double> tile_cpu_ms_; // [tile * 4 + {0: raster, 1: shade, 2: ao, 3: shafts}]
     AlignedArray<u32> tile_shaded_;    // [tile] -> shading evaluations
     // SSAO planes, half resolution (see AoFrame).
     AlignedArray<float> ao_raw_, ao_, ao_depth_;
@@ -170,6 +176,24 @@ private:
     std::vector<AlignedArray<DepthSetup>> shadow_setups_; // [chunk] -> setups
     std::vector<const DepthSetup*> shadow_ptrs_;
     std::vector<std::vector<u32>> shadow_bins_; // [chunk * shadow tiles + tile]
+    // Coloured shadows: transparent casters' setups per chunk with what shadow_transmittance needs,
+    // bins over the sun cascades' tiles (they come first in the shadow tile space), and a slot of
+    // transmittance planes per tile that has any (see ShadowFrame::transmit).
+    struct TransmitSetup {
+        DepthSetup ds;
+        Vec3 n;       // geometric normal, world space
+        u32 material; // index into the material table
+    };
+    bool any_transmit_ = false;
+    u32 sun_tiles_ = 0;
+    std::vector<AlignedArray<TransmitSetup>> transmit_setups_; // [chunk] -> setups
+    std::vector<std::vector<u32>> transmit_bins_;              // [chunk * sun tiles + tile]
+    std::vector<u32> transmit_slot_;                           // [sun tile] -> slot or kNoTransmit
+    u32 transmit_slots_ = 0;
+    AlignedArray<float> transmit_; // [slot][4][kTilePixels]: depth, r, g, b
+
+    // Light shafts (Lighting::shafts), half resolution like the SSAO planes.
+    AlignedArray<float> shaft_raw_[3], shaft_[3], shaft_depth_;
 };
 
 } // namespace tw

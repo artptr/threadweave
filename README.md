@@ -23,7 +23,7 @@ Demo scenes (`--scene NAME`):
 - `castle`: a medieval castle on a moonlit night. A great hall with bump-mapped ashlar walls,
   flagstones and a timber roof, a hearth, wall torches, suits of polished plate armour, weapon
   trophies, banners and long tables; moonlight falls through its tall stained-glass windows
-  across the floor.
+  in beams, throwing the panes' colours across the floor.
   Outside: a cobbled courtyard with a well and a brazier, curtain walls, towers and a gatehouse,
   wooded hills and a starry sky with the moon. Three guards patrol carrying torches whose light
   casts moving shadows, and the camera flies a 96-second loop from the hall out over the courtyard
@@ -68,7 +68,11 @@ visibility buffer's normals.
 Transparent materials (alpha-blended, additive, and glass with fresnel and per-channel tint) are
 rasterized after a tile's opaque surfaces into per-pixel lists of the four nearest fragments,
 tested against the opaque depth per MSAA sample, and composited back to front in linear HDR before
-the tonemap. The result does not depend on submission order.
+the tonemap. The result does not depend on submission order. Transparent casters can filter the
+sun instead of casting nothing: the shadow pass keeps, per cascade texel, the product of their
+transmittance, so stained glass throws coloured light. Light shafts ray-march the sun cascades
+along every view ray at half resolution, so shadowed air stays dark and beams show through
+windows and doorways; an optional box limits the dusty air to a room.
 
 The output is bit-identical for any thread count. Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 

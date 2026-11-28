@@ -113,7 +113,8 @@ int main(int argc, char** argv) {
                 jobs.thread_count(), opt.headless ? "headless" : "window", opt.scene.c_str(), opt.msaa);
 
     const double start = tw::now_seconds();
-    double sum_ms = 0, sum_xform = 0, sum_shadow = 0, sum_setup = 0, sum_raster = 0, sum_ao = 0;
+    double sum_ms = 0, sum_xform = 0, sum_shadow = 0, sum_setup = 0, sum_raster = 0, sum_ao = 0,
+           sum_shafts = 0;
     tw::u32 frame = 0;
     for (; opt.frames == 0 || frame < opt.frames; ++frame) {
         if (!presenter->pump_events()) break;
@@ -131,17 +132,20 @@ int main(int argc, char** argv) {
         sum_setup += s.setup_ms;
         sum_raster += s.raster_ms;
         sum_ao += s.ao_ms;
+        sum_shafts += s.shafts_ms;
         presenter->present(fb, s, frame);
     }
 
     if (frame > 0) {
         const tw::FrameStats& s = pipeline.stats();
         std::printf("%u frames | avg %.2f ms (%.1f fps) | xform %.2f  shadow %.2f  setup %.2f  raster+shade "
-                    "%.2f ms (ao %.2f)\n",
+                    "%.2f ms (ao %.2f, shafts %.2f)\n",
                     frame, sum_ms / frame, 1000.0 * frame / sum_ms, sum_xform / frame, sum_shadow / frame,
-                    sum_setup / frame, sum_raster / frame, sum_ao / frame);
+                    sum_setup / frame, sum_raster / frame, sum_ao / frame, sum_shafts / frame);
         std::printf("triangles: %u submitted, %u rasterized, %u setup chunks, %u shadow setups\n",
                     s.triangles_in, s.triangles_setup, s.setup_chunks, s.shadow_triangles);
+        if (s.transmit_tiles > 0)
+            std::printf("coloured shadows: %u sun shadow tiles with transmittance\n", s.transmit_tiles);
         if (s.transparent_tiles > 0)
             std::printf("transparency: %u tiles with fragment lists, %u fragments\n", s.transparent_tiles,
                         s.fragments);

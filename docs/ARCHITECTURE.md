@@ -20,6 +20,7 @@
                                                                (each ║ a separate parallel_for over tiles)
                                                     with 4x MSAA: 3 rasters 4 sample planes, 3b resolves (3d)
                                                     transparency: 3 then rasters fragment lists, 3b composites (3e)
+                                                    light shafts: 3 raster ║ march ║ blur ║ 3b shade (3f)
 ```
 
 1. **Transform** (`Pipeline::transform`): `parallel_for` over vertices of each instance. Inputs and
@@ -58,6 +59,27 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
    - raster: `parallel_for` over the tiles of all maps, depth only (`raster_depth_in_tile`,
      the same 64-trip block kernel without the id store). Max-depth is order independent, so the
      maps are deterministic regardless of scheduling.
+   **Coloured shadows** (`ShadowSettings::transmit`, sun cascades only): transparent instances
+   without a proxy (and not additive) become *transmitting* casters instead of casting nothing.
+   - setup: per cascade the triangle overlaps, one layer per surface the light crosses: faces
+     turned towards the light (vertex order kept), or both sides of a two-sided pane. The setup is
+     kept with its world normal and material (`TransmitSetup`) and binned over the cascade's tiles
+     in bins of its own. Cascade tiles with any such bin get a *slot* of four planes (64 KiB): the
+     depth of the transparent caster nearest the light, and the product of all their
+     transmittances in r, g, b.
+   - raster, in the same tile job as the depth: `raster_cover_in_tile` (the 64-trip kernel with no
+     depth test, writing coverage and depth) marks the texels a triangle covers; each one is
+     moved back into the world from its map position and depth, and
+     `shadow_transmittance(material, position, normal, light)` multiplies into the slot: what
+     `shade_glass` would transmit seen from the light (fresnel at the light's angle, the stained
+     pane's tint, nothing through the lead, haze dimming by half of its scattering), or `1 − opacity`
+     shaped as the material's fragment coverage. Bins are walked in chunk order, so the products
+     round identically for any thread count; the depth is a max, order independent anyway.
+   - lookup (`sun_visibility_tinted`, opaque receivers only: a pane must not filter itself): with
+     the PCF's own offset position, a bilinear 2×2 over the slot texels; a texel tints the key light
+     only where the receiver lies more than two texels farther from the light than its caster.
+     Lit points only, and a footprint inside a tile without a slot returns 1 at once. Scenes
+     without transparent casters never allocate a slot and shade exactly as before.
 
 2. **Setup + bin** (`Pipeline::setup_and_bin`, `clip_and_setup`): `parallel_for` over triangle chunks
    (chunk size depends only on triangle and thread counts; several chunks per thread). Per triangle:
@@ -251,9 +273,11 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      (fragments lie anywhere in front of the opaque surfaces), so point lights still reach glass
      near the camera; the far bound holds since every fragment is in front of an opaque sample.
    - **Shadows**: transparent instances cast none (moonlight still falls through the castle's
-     windows) unless the instance has a `shadow_mesh`, which then casts opaque. Coloured shadows
-     are not modelled. Transparent surfaces receive sun and point-light shadows; glass looks up
-     the light's side of the surface, since it is lit through from either side.
+     windows) unless the instance has a `shadow_mesh`, which then casts opaque, or the scene turns
+     on coloured sun shadows (`ShadowSettings::transmit`, stage S), where they filter the key
+     light. Point-light shadows ignore them. Transparent surfaces receive sun and point-light
+     shadows; glass looks up the light's side of the surface, since it is lit through from either
+     side.
    - `kGlass`: Schlick fresnel reflection of the sky (or uniform surroundings), ^128 highlights
      of the key and point lights, *haze* that scatters light arriving from either side (old glass
      glows when lit from behind), and optional leaded stained glass: diamond quarries in the plane
@@ -265,6 +289,34 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      transmits by its base colour (normalized to its brightest channel), like a coloured gem.
      Sanctuary's crystals are two-sided, so their far facets show through, and keep casting
      solid shadows through their own mesh as `shadow_mesh`.
+
+3f. **Light shafts** (`render/shafts.*`, `Lighting::shafts`, needs sun cascades): the key light
+   scattered towards the eye by the air, with the air in shadow left dark, so moonlight shows as
+   beams through doorways and windows and the battlements cast shadows into the mist. Laid out like
+   SSAO: with shafts on, stage 3 splits into raster, march, blur and shade passes over tiles.
+   - **March** (`shafts_tile`) at half resolution, texel (hx, hy) for pixel (2hx, 2hy): `steps`
+     points along the view ray from the camera to the visible surface (sky: `max_distance`, where
+     every ray is capped). Each point is looked up
+     in the finest cascade containing it, one texel, lit or not, times the coloured transmittance
+     of any transparent caster in front of it (`transmit_texel`); beyond the cascades it is lit.
+     The sum is weighted by the fog's extinction to the point (one `exp` per ray, then a factor
+     per step) and the Henyey–Greenstein phase of the angle to the light (`anisotropy`, normalized
+     to 1 for g = 0), times `density` and the step length. A point outside the optional world box
+     `volume_min`..`volume_max` scatters only `outside` times as much: castle fills its hall with
+     smoky air (`density` 0.1) and leaves the night outside nearly clear (`outside` 0.03), since
+     uniform haze over the open courtyard looked like fog, not moonlight. The box must stay inside
+     the room: castle's ends at the wall tops, as above them it would hold the open air over the
+     roof slopes and show as haze on the roof.
+   - The steps' offset along the ray cycles over a 4×4 Bayer pattern of texels; the **blur**
+     (`shafts_blur_tile`) is SSAO's 5×5 box with half-weight end taps, so each texel averages all
+     16 offsets (16 × `steps` points per ray) without noise. Depth-aware with a loose tolerance
+     (25% of view depth): the scattered light varies slowly with distance, and a tight tolerance
+     would leave the pattern on floors seen at a grazing angle.
+   - **Upsample** (`shafts_at`) at the depth of sample 0, added to the linear colour before the
+     tonemap: interior pixels, every group of an edge pixel and every composited sample of a
+     transparent pixel. Over transparent fragments the shafts are added after compositing,
+     undimmed by the glass (they are only known up to the opaque surface). The tile loop has an
+     instantiation with and one without shafts, so scenes without them shade exactly as before.
 
 ## Threading model
 
@@ -284,6 +336,10 @@ and the caller blocks until all workers have left the batch. It is deliberately 
   size and layout: 22.5 MiB at 1280×720.
 - Transparent fragment lists (count, then 4 layers of depth, id and sample mask) take 148 KiB per
   tile that has transparent triangles binned, allocated only for those tiles.
+- Coloured shadows: 64 KiB (depth plus r, g, b transmittance) per sun-cascade tile that transparent
+  casters touch (castle: 30–60 tiles, 2–4 MiB).
+- Light shafts: seven half-resolution planes (raw and filtered r, g, b, view depth), 1.4 MiB each at
+  1280×720.
 - SSAO planes (raw AO, filtered AO, view depth) are half resolution, linear rows of
   `stride / 2` floats, 1.4 MiB each at 1280×720.
 - Colour is linear (row `stride`) for presentation. Depth and visibility are **tiled block-linear**:

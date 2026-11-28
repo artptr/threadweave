@@ -6,6 +6,7 @@ add_library(threadweave STATIC
     render/raster.cpp
     render/shading.cpp
     render/ssao.cpp
+    render/shafts.cpp
     render/pipeline.cpp
     render/image_io.cpp
     demo/castle_scene.cpp

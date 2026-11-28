@@ -914,3 +914,42 @@ switching parts off and with temporary counters. Tried and dropped, both bit-ide
 Not done: ~490 of the 2560 shadow tiles are empty each frame but still cleared (~1 ms at 1
 thread, 0.4% of the frame). Skipping the clear of a tile that was already empty last frame would
 keep the output identical, but adds per-tile state carried across frames for little gain.
+
+### 2026-11-29 — coloured glass shadows and volumetric light shafts (`castle`)
+
+New: `ShadowSettings::transmit` (transparent casters filter the sun through per-texel
+transmittance slots in the cascades) and `Lighting::shafts` (half-resolution ray-march of the sun
+cascades, blurred and upsampled like SSAO). Only `castle` turns them on (density 0.03, anisotropy
+0.2, 12 m, 16 steps). `raster_cover_in_tile`'s block kernel (`plain_cover_block`) is loop-vectorized
+at full width (`vectorization width: 16`), like `cover_block`. `headless` preset, 1280×720, 4x MSAA,
+`tw_bench --scene <s> --threads 1,8 --frames 60` (+20 warmup), two interleaved runs each, before →
+after:
+
+| scene     | threads | frame ms                      | shadow      | shafts (cpu) | shade cpu                     |
+|-----------|--------:|------------------------------:|------------:|-------------:|------------------------------:|
+| castle    | 1       | 262.54, 257.08 → 296.55, 291.75 | 35.8, 34.7 → 36.2, 35.5 | 23.8, 23.5   | 211.42, 207.65 → 221.90, 218.40 |
+| castle    | 8       | 38.04, 35.95 → 43.95, 40.47   | 5.9, 5.6 → 6.3, 5.8 | 3.6, 3.3 (27.0, 25.3) | 235.62, 223.79 → 249.42, 231.19 |
+| knot      | 1       | 79.35, 79.30 → 79.06, 79.15   |             |              | 47.13, 47.09 → 46.76, 46.84   |
+| knot      | 8       | 11.40, 11.36 → 11.32, 11.34   |             |              | 49.46, 49.49 → 49.38, 49.25   |
+| sanctuary | 1       | 159.98, 160.85 → 159.80, 160.77 |           |              | 100.07, 100.58 → 100.00, 100.53 |
+| sanctuary | 8       | 23.74, 23.87 → 23.03, 24.07   |             |              | 109.03, 109.54 → 105.84, 110.23 |
+
+Castle at 8 threads costs ~4.5 ms per frame (+12%; the first castle run pair was noisier). Split
+by switching each part off (8 threads, 24 steps at the time): coloured shadows +1.0 ms (shadow
++0.3, shade cpu +4.3: the tinted lookup), shafts +4.9 ms (the pass 3.9 ms wall; shade cpu +2.2 for
+the upsample; raster cpu +0.7, since raster and shade no longer share one tile job and the tile's
+planes leave the cache in between). 16 steps instead of 24 saved 0.8 ms (shafts cpu 31.4 → 25.1)
+with no visible difference: the 4×4 step pattern and the blur already give 256 points per ray.
+
+A first version cost knot and sanctuary 2–3% of frame time although they use neither feature:
+`sun_visibility` had taken an optional tint pointer and the tile loop a per-pixel shafts flag,
+which grew `shade_point` and the interior pixel loop. Now the tinted lookup is its own
+out-of-line instantiation (`sun_visibility_tinted`) and the tile loop has a with-shafts and a
+without-shafts instantiation; knot and sanctuary are back within noise, and every scene but
+castle keeps its headless last-frame hash.
+
+Follow-up, same day: castle's shafts confined to the hall (`ShaftSettings::volume_min/max`,
+`outside` 0.03, `density` 0.1, rays up to 30 m instead of 12 so the hall's length is covered).
+Same benchmark, two runs: 1 thread 296.55, 291.75 → 299.47, 299.92 ms (shafts cpu 23.8, 23.5 →
+31.5, 31.6); 8 threads 43.95, 40.47 → 41.69, 42.94 ms (shafts 3.6, 3.3 → 4.4, 4.5 ms wall). The
+longer rays reach coarser cascades, so each step searches further; the box test per step is cheap.
