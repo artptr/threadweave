@@ -317,21 +317,18 @@ TW_FORCEINLINE float shadow_pcf(const float* TW_RESTRICT depth, u32 res, float u
     const i32 last = i32(res) - 1;
     const u32 tiles_x = res / kTileSize;
     u32 col[kTexels], row[kTexels];
-    float wx[kTexels], wy[kTexels];
     for (i32 k = 0; k < kTexels; ++k) {
         col[k] = tiled_col(u32(std::clamp(x0 + k, 0, last)));
         row[k] = tiled_row(u32(std::clamp(y0 + k, 0, last)), tiles_x);
-        wx[k] = wy[k] = 1.0f;
     }
-    wx[0] = 1.0f - fx;
-    wx[kTaps] = fx;
-    wy[0] = 1.0f - fy;
-    wy[kTaps] = fy;
+    // Texel weight k along an axis with fraction f. A select on the constant k, not a weight array:
+    // filling an array of ones becomes a memset call plus stack reloads.
+    const auto weight = [](int k, float f) { return k == 0 ? 1.0f - f : (k == kTaps ? f : 1.0f); };
     float sum = 0.0f;
     for (int j = 0; j < kTexels; ++j) {
         float rs = 0.0f;
-        for (int k = 0; k < kTexels; ++k) rs += z >= depth[row[j] + col[k]] ? wx[k] : 0.0f;
-        sum += wy[j] * rs;
+        for (int k = 0; k < kTexels; ++k) rs += z >= depth[row[j] + col[k]] ? weight(k, fx) : 0.0f;
+        sum += weight(j, fy) * rs;
     }
     return sum * (1.0f / float(kTaps * kTaps));
 }

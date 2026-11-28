@@ -512,3 +512,37 @@ the switching version had got that from its widened far blades.
 ~1.26M triangles submitted (+~460k), ~630k rasterized (+~230k); shadow setups unchanged. Most of
 the cost is per pixel: blades about a pixel wide make most meadow pixels MSAA edge pixels, so they
 are shaded ~1.78 times instead of ~1.44, and the raster walks many small triangles.
+
+### 2026-11-28 — shadow PCF: texel weights without a weight array
+
+A shade-stage profile (sampling plus temporary counters, all four lit scenes) put sun shadow
+filtering (`sun_visibility`, a 4×4-texel tent) at 11–19% of shade CPU in every scene. Part of it
+was `shadow_pcf`'s weight arrays: the loop that filled `wx`/`wy` with ones compiled to two
+`memset_pattern16` library calls per lookup, and the taps then reloaded the weights from the stack.
+The weights are now a select on the constant texel index (`1 - f`, `1`, …, `f`), which folds into
+the unrolled taps. Same weights, same summation order: all 25 headless hashes (sanctuary, knot,
+jungle, castle, tree at t = 7, 50 and 80 s; `--msaa 1` at t = 36 s; 3 threads at t = 20 s) are
+unchanged, and `sun_visibility` contains no calls any more.
+
+Microbenchmark of the filter alone (2M scanline-coherent lookups, best of 7): 4×4 sun tent
+16.4 → 14.0 ns, 2×2 cube-map lookup 6.1 → 5.8 ns, results bit-identical.
+
+`tw_bench --scene <s> --threads 1,8 --frames 60` (+20 warmup), 1280×720, 4x MSAA, `headless`
+preset, before/after interleaved, median of 3 runs (frame ms / shade cpu ms):
+
+| scene     | threads | before          | after           | shade cpu |
+|-----------|--------:|----------------:|----------------:|----------:|
+| castle    | 1       | 280.57 / 218.62 | 275.76 / 213.74 | −2.2%     |
+| castle    | 8       | 39.05 / 228.26  | 39.11 / 227.91  | noise     |
+| jungle    | 1       | 321.11 / 140.14 | 318.11 / 137.63 | −1.8%     |
+| jungle    | 8       | 47.71 / 147.65  | 48.24 / 147.12  | noise     |
+| sanctuary | 1       | 172.70 / 105.11 | 167.18 / 101.03 | −3.9%     |
+| sanctuary | 8       | 26.58 / 109.84  | 25.04 / 106.96  | −2.6%     |
+| tree      | 1       | 392.61 / 196.69 | 388.20 / 192.88 | −1.9%     |
+| tree      | 8       | 64.14 / 201.92  | 64.34 / 201.58  | noise     |
+
+Raster cpu and the shadow pass are unchanged. Tried and dropped: when a 2×2 cube-map footprint
+lies within one 8-texel block row (7 times in 8), derive the second column index from the first.
+1.2 ns faster per lookup in the microbenchmark, but castle shade cpu went 213.7 → 223.0 ms
+(1 thread, all 3 runs), likely a mispredicted branch on real cube-map lookups. The same branch for
+the 4×4 tent (fits a block 5 times in 8) gained nothing even in the microbenchmark.
