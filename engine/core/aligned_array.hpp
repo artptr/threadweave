@@ -55,6 +55,7 @@ public:
     T* data() { return data_; }
     const T* data() const { return data_; }
     usize size() const { return size_; }
+    usize capacity() const { return capacity_; }
     bool empty() const { return size_ == 0; }
     T& operator[](usize i) { return data_[i]; }
     const T& operator[](usize i) const { return data_[i]; }

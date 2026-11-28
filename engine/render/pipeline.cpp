@@ -44,6 +44,23 @@ void transform_range(const Mat4& mvp, const Mat4& model, const Mesh& m, u32 begi
     }
 }
 
+// Outcodes of clip-space vertices [begin, end) into `oc`: bit p set when the vertex is outside
+// frustum plane p, with exactly the comparisons of clip_and_setup's trivial reject (near, +-x,
+// +-y; NaN is never outside). A triangle whose three codes share a bit is trivially rejected there.
+// Returns their AND: a bit left set means every vertex is outside that plane.
+u32 vertex_outcodes(u32 begin, u32 end, const float* TW_RESTRICT cx, const float* TW_RESTRICT cy,
+                    const float* TW_RESTRICT cz, const float* TW_RESTRICT cw, u8* TW_RESTRICT oc) {
+    u32 all = 0x1Fu;
+    for (u32 i = begin; i < end; ++i) {
+        const float x = cx[i], y = cy[i], z = cz[i], w = cw[i];
+        const u32 code = (z > w ? 1u : 0u) | (x > w ? 2u : 0u) | (x < -w ? 4u : 0u) | (y > w ? 8u : 0u) |
+                         (y < -w ? 16u : 0u);
+        oc[i] = u8(code);
+        all &= code;
+    }
+    return all;
+}
+
 // World -> light space (x, y across the shadow map, d along the light): three dot products per
 // vertex over SoA streams, vectorizes like transform_range.
 void light_space_range(Vec3 right, Vec3 up, Vec3 fwd, u32 begin, u32 end, const float* TW_RESTRICT wx,
@@ -168,21 +185,35 @@ void Pipeline::transform(std::span<const MeshInstance> instances, std::span<cons
 
     for (AlignedArray<float>* s : {&cx_, &cy_, &cz_, &cw_, &wx_, &wy_, &wz_, &nx_, &ny_, &nz_})
         s->resize(vertices);
+    outcode_.resize(vertices);
     if (light_space)
         for (AlignedArray<float>* s : {&lx_, &ly_, &ld_}) s->resize(vertices);
 
-    for (const InstanceRange& range : ranges_) {
+    for (usize r = 0; r < ranges_.size(); ++r) {
+        InstanceRange& range = ranges_[r];
         const MeshInstance& inst = instances[range.instance];
         const Mat4 mvp = view_proj * inst.model;
         const u32 base = range.first_vertex;
-        jobs_.parallel_for(range.mesh->vertex_count(), kVertexGrain, [&](u32, u32 begin, u32 end) {
+        const bool main_view = r < instances.size(); // shadow proxies are never set up in the view
+        const u32 count = range.mesh->vertex_count();
+        if (chunk_outcodes_.size() < JobSystem::chunk_count(count, kVertexGrain))
+            chunk_outcodes_.resize(JobSystem::chunk_count(count, kVertexGrain));
+        jobs_.parallel_for(count, kVertexGrain, [&](u32 chunk, u32 begin, u32 end) {
             transform_range(mvp, inst.model, *range.mesh, begin, end, base, cx_.data(), cy_.data(),
                             cz_.data(), cw_.data(), wx_.data(), wy_.data(), wz_.data(), nx_.data(),
                             ny_.data(), nz_.data());
+            if (main_view)
+                chunk_outcodes_[chunk] = vertex_outcodes(base + begin, base + end, cx_.data(), cy_.data(),
+                                                         cz_.data(), cw_.data(), outcode_.data());
             if (light_space)
                 light_space_range(shadow_.right, shadow_.up, shadow_.fwd, base + begin, base + end,
                                   wx_.data(), wy_.data(), wz_.data(), lx_.data(), ly_.data(), ld_.data());
         });
+        if (main_view && count > 0) {
+            u32 all = ~0u;
+            for (u32 c = 0; c < JobSystem::chunk_count(count, kVertexGrain); ++c) all &= chunk_outcodes_[c];
+            range.offscreen = all != 0;
+        }
     }
 }
 
@@ -209,8 +240,13 @@ void Pipeline::setup_and_bin(const Viewport& vp, u32 tiles_x, u32 tiles) {
     chunk_ptrs_.resize(chunks_);
 
     jobs_.parallel_for(triangles, grain, [&](u32 chunk, u32 begin, u32 end) {
-        std::vector<TriSetup>& setups = chunk_setups_[chunk];
-        setups.clear();
+        // Setups are written straight into the chunk's array through a local count and pointer:
+        // its header shares a cache line with other chunks', so it is touched only to grow and once
+        // at the end (updating its size per triangle made 8 threads slower than the copy it saves).
+        AlignedArray<TriSetup>& setups = chunk_setups_[chunk];
+        setups.resize(0);
+        TriSetup* out = setups.data();
+        usize count = 0, capacity = setups.capacity();
         std::vector<u32>* bins = &bins_[usize(chunk) * tiles];
         for (u32 t = 0; t < tiles; ++t) bins[t].clear();
         std::vector<u32>* tbins = any_transparent_ ? &transparent_bins_[usize(chunk) * tiles] : nullptr;
@@ -221,12 +257,18 @@ void Pipeline::setup_and_bin(const Viewport& vp, u32 tiles_x, u32 tiles) {
         usize inst = 0;
         while (ranges_[inst].end_triangle <= begin) ++inst;
 
-        TriSetup clipped[kMaxClippedTriangles];
         for (u32 tri = begin; tri < end; ++tri) {
             while (ranges_[inst].end_triangle <= tri) ++inst;
             const InstanceRange& range = ranges_[inst];
+            if (range.offscreen) { // all its triangles would be trivially rejected
+                tri = std::min(end, range.end_triangle) - 1;
+                continue;
+            }
             const u32* idx = range.mesh->indices.data() + usize(tri - range.first_triangle) * 3;
             const u32 base = range.first_vertex;
+            // Trivially rejected (all three vertices outside one frustum plane): skip it before
+            // gathering its vertices; clip_and_setup would return 0.
+            if (outcode_[base + idx[0]] & outcode_[base + idx[1]] & outcode_[base + idx[2]]) continue;
             std::vector<u32>* target = range.transparent ? tbins : bins;
 
             ClipVertex v[3];
@@ -235,13 +277,18 @@ void Pipeline::setup_and_bin(const Viewport& vp, u32 tiles_x, u32 tiles) {
                 v[k] = {cx_[i], cy_[i], cz_[i], cw_[i], {nx_[i], ny_[i], nz_[i], wx_[i], wy_[i], wz_[i]}};
             }
 
-            const int n = clip_and_setup(v, vp, range.cull, range.material, clipped);
-            for (int s = 0; s < n; ++s) {
-                const u32 local = static_cast<u32>(setups.size());
-                setups.push_back(clipped[s]);
-                bin_setup(clipped[s], local, target, tiles_x, vp.sample_margin);
+            if (count + kMaxClippedTriangles > capacity) { // grows only while the scene does
+                setups.resize(count);
+                setups.reserve(2 * (count + kMaxClippedTriangles));
+                out = setups.data();
+                capacity = setups.capacity();
             }
+            const int n = clip_and_setup(v, vp, range.cull, range.material, out + count);
+            for (int s = 0; s < n; ++s)
+                bin_setup(out[count + usize(s)], u32(count) + u32(s), target, tiles_x, vp.sample_margin);
+            count += usize(n);
         }
+        setups.resize(count);
         chunk_ptrs_[chunk] = setups.data();
     });
 
@@ -416,16 +463,26 @@ void Pipeline::shadow_setup_and_bin(const Lighting& lighting) {
     const Viewport point_vp = Viewport::make(pres, pres);
 
     jobs_.parallel_for(triangles, grain, [&](u32 chunk, u32 begin, u32 end) {
-        std::vector<DepthSetup>& setups = shadow_setups_[chunk];
-        setups.clear();
+        // A local count and pointer, as in setup_and_bin: the array's header shares a cache line
+        // with other chunks'.
+        AlignedArray<DepthSetup>& setups = shadow_setups_[chunk];
+        setups.resize(0);
+        DepthSetup* dst = setups.data();
+        usize count = 0, capacity = setups.capacity();
         std::vector<u32>* bins = &shadow_bins_[usize(chunk) * tiles];
         for (u32 t = 0; t < tiles; ++t) bins[t].clear();
 
         auto emit = [&](const DepthSetup& ts, u32 map) {
+            if (count == capacity) { // grows only while the scene does
+                setups.resize(count);
+                setups.reserve(2 * count + kMaxClippedTriangles);
+                dst = setups.data();
+                capacity = setups.capacity();
+            }
             const ShadowMapInfo& info = shadow_maps_[map];
-            const u32 local = static_cast<u32>(setups.size());
-            setups.push_back(ts);
-            bin_setup(ts, local, bins + info.first_tile, info.tiles_x, 0);
+            dst[count] = ts;
+            bin_setup(ts, u32(count), bins + info.first_tile, info.tiles_x, 0);
+            ++count;
         };
 
         usize inst = 0;
@@ -538,6 +595,7 @@ void Pipeline::shadow_setup_and_bin(const Lighting& lighting) {
                 }
             }
         }
+        setups.resize(count);
         shadow_ptrs_[chunk] = setups.data();
     });
 

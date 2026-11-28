@@ -94,6 +94,9 @@ private:
         bool casts;       // rendered into shadow maps (false when a proxy casts instead, or transparent)
         bool transparent; // binned into transparent_bins_
         bool cull;        // back faces are culled (not two-sided)
+        // Main view: every vertex lies outside one and the same frustum plane, so every triangle
+        // fails clip_and_setup's trivial reject. Setup skips the range (same result, no gathers).
+        bool offscreen = false;
     };
 
     void transform(std::span<const MeshInstance> instances, std::span<const MaterialDesc> materials,
@@ -116,11 +119,13 @@ private:
     AlignedArray<float> cx_, cy_, cz_, cw_;
     AlignedArray<float> wx_, wy_, wz_;
     AlignedArray<float> nx_, ny_, nz_;
+    AlignedArray<u8> outcode_; // main view: frustum planes each vertex is outside (vertex_outcodes)
 
     std::vector<InstanceRange> ranges_;
+    std::vector<u32> chunk_outcodes_; // per transform chunk of one range: AND of vertex outcodes
     u32 shadow_triangles_in_ = 0; // triangles over all ranges, proxies included
     u32 chunks_ = 0;
-    std::vector<std::vector<TriSetup>> chunk_setups_; // [chunk] -> setups
+    std::vector<AlignedArray<TriSetup>> chunk_setups_; // [chunk] -> setups
     std::vector<const TriSetup*> chunk_ptrs_;         // [chunk] -> chunk_setups_[chunk].data()
     std::vector<std::vector<u32>> bins_;              // [chunk * tiles + tile] -> local setup indices
     // Transparency: bins of transparent triangles (like bins_, used when any_transparent_), and for
@@ -154,7 +159,7 @@ private:
     u32 point_slot_light_[kMaxPointLights] = {}; // slot -> index into Lighting::points
     u32 shadow_chunks_ = 0;
     AlignedArray<float> shadow_depth_;                   // [map][tile][kTilePixels], block-linear
-    std::vector<std::vector<DepthSetup>> shadow_setups_; // [chunk] -> setups
+    std::vector<AlignedArray<DepthSetup>> shadow_setups_; // [chunk] -> setups
     std::vector<const DepthSetup*> shadow_ptrs_;
     std::vector<std::vector<u32>> shadow_bins_; // [chunk * shadow tiles + tile]
 };

@@ -663,3 +663,47 @@ preset, before/after interleaved, median of 3 runs (frame ms / raster cpu ms):
 | castle    | 8       | 37.32 / 21.27  | 36.81 / 17.87  | −1.4%  |
 
 Shade cpu unchanged everywhere; shadow 0 to −7% (jungle 8.53 → 8.05 ms at 8 threads).
+
+### 2026-11-28 — setup: exact frustum reject before gathering; no false sharing on setup arrays
+
+Tree submits 1.26M triangles per frame and sets up 632k. 534k are trivially rejected (all three
+vertices outside one frustum plane), 80k are back faces, 12k have zero area. Each rejected
+triangle still gathered its three vertices' ten attributes (30 indexed loads) before
+`clip_and_setup` looked at its positions.
+
+- The transform stage now writes each main-view vertex's outcode (`vertex_outcodes`: the trivial
+  reject's own comparisons; NaN is never outside) to a byte per vertex, and ANDs them per range
+  through per-chunk slots (chunk boundaries do not depend on the thread count, AND does not depend
+  on order). Setup skips a range whose vertices all lie outside one plane (tree: 314 ranges, 148k
+  triangles) and rejects a triangle whose three codes share a bit before gathering anything.
+  Every skipped triangle is one `clip_and_setup` returns 0 for, so ids and pixels are unchanged.
+- Main-view setups are written straight into the chunk's array (`AlignedArray`, uninitialized
+  growth) instead of being built in a local buffer and copied (200 bytes per setup).
+- Both setup passes keep each chunk's count and write pointer in locals and touch the array only to
+  grow it (only while a scene grows) and once at the end. `push_back` on per-chunk `std::vector`s
+  updated an end pointer per setup on cache lines shared between chunks: false sharing. A first
+  version of the in-place write that resized the array around every triangle made setup at 8
+  threads 34% slower; the local count turned it into the largest gain here. The shadow pass
+  (`DepthSetup`, still copied from its clip buffer) gets the same treatment.
+
+All 25 headless hashes are unchanged; `tsan` build: 39 tests and an 8-thread tree render without
+warnings.
+
+`tw_bench --scene <s> --threads 1,8 --frames 60` (+20 warmup), 1280×720, 4x MSAA, `headless`
+preset, before/after interleaved, median of 3 runs (frame / setup / shadow, ms):
+
+| scene     | threads | before                 | after                  | frame  |
+|-----------|--------:|-----------------------:|-----------------------:|-------:|
+| tree      | 1       | 329.54 / 45.64 / 31.05 | 319.60 / 34.38 / 31.50 | −3.0%  |
+| tree      | 8       | 57.11 / 9.07 / 7.15    | 51.47 / 5.11 / 5.39    | −9.9%  |
+| jungle    | 1       | 283.96 / 29.08 / 41.39 | 278.00 / 22.33 / 41.77 | −2.1%  |
+| jungle    | 8       | 42.68 / 5.06 / 8.09    | 39.23 / 3.21 / 6.46    | −8.1%  |
+| knot      | 1       | 78.68 / 5.58 / 9.11    | 78.62 / 5.26 / 9.29    | 0%     |
+| knot      | 8       | 11.98 / 1.06 / 2.02    | 11.20 / 0.76 / 1.54    | −6.5%  |
+| sanctuary | 1       | 159.85 / 7.29 / 22.42  | 158.12 / 5.23 / 22.59  | −1.1%  |
+| sanctuary | 8       | 23.74 / 1.34 / 4.49    | 22.97 / 0.84 / 4.12    | −3.2%  |
+| castle    | 1       | 263.80 / 6.18 / 34.09  | 261.30 / 3.67 / 34.22  | −0.9%  |
+| castle    | 8       | 36.84 / 1.06 / 5.90    | 36.07 / 0.60 / 5.52    | −2.1%  |
+
+Transform is 3–11% slower (the outcode pass; tree 9.22 → 9.80 ms at 1 thread), and the shadow
+pass 0.4–2% slower at 1 thread: at 8 threads both setup passes win far more than that.
