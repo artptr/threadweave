@@ -1062,7 +1062,9 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     const float n_dot_l = max0(dot(n, key_dir));
     const float n_dot_f = max0(dot(n, fill_dir));
     const Vec3 h = normalize(key_dir + v);
-    const float spec = pow64(max0(dot(n, h)));
+    // No highlight with the key light behind the surface: the Blinn lobe can be nonzero there, and
+    // the shadow lookup above is skipped, so it would light silhouettes turned away from the sun.
+    const float spec = n_dot_l > 0.0f ? pow64(max0(dot(n, h))) : 0.0f;
     // Ambient occlusion darkens the light standing in for indirect bounce: the sky
     // hemisphere and the fill. Water reflects the sky instead; emissive is unlit.
     float ao = 1.0f;

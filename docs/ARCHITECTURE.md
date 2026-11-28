@@ -144,7 +144,8 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      maps hold back faces, so a bias towards the light would leak light along every contact where a
      caster stands on a receiver), then run a 4×4-texel PCF (three
      bilinear taps per axis, fixed shape). Near a cascade's border it cross-fades into the next
-     one; the last fades out to unshadowed. Skipped for pixels the key light can't reach anyway.
+     one; the last fades out to unshadowed. Skipped for pixels the key light can't reach anyway,
+     which therefore get no key highlight either (the Blinn lobe can be nonzero for n·l ≤ 0).
    - Ambient occlusion (`ssao_at`, when `Lighting::ao.radius > 0`) scales the hemispheric
      ambient and the fill light; water and emissive materials ignore it. See 3c.
    - Point-light shadows (`point_visibility`) scale that light's diffuse and specular where it
