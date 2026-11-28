@@ -732,3 +732,44 @@ preset, before/after interleaved, median of 3 runs (frame / transform, ms):
 
 At 1 thread every scene is unchanged (tree 9.80 ms transform both ways). Knot has two ranges, so
 nothing changes there (one of its "before" runs came out 13% slower in every stage).
+
+### 2026-11-28 — shadow pass: orthographic setup without divides; light space only for casters
+
+Tree's shadow pass (4 cascades) took 31.9 ms at 1 thread: setup 22.4 ms, raster 10.4 ms. Of the
+setup, 14 ms went to 665k `clip_and_setup_depth` calls (~21 ns each) for 220k caster triangles
+facing away from the sun; 353k of those calls produce nothing (tiny leaf proxies in the coarse
+cascades: zero snapped area or no texel centre covered).
+
+- Sun cascades are orthographic: w = 1 at every vertex, and clipping keeps it (1 + (1 − 1)·t).
+  `clip_and_setup_depth_ortho` sets them up with `setup_triangle<..., kOrtho>`, which takes 1 / w
+  as 1 instead of dividing: the same values (x · 1 = x), without three divides on the path to the
+  snapped vertices of every candidate. Point-light cube faces keep the perspective path.
+- The transform computes light-space coordinates only for ranges that cast: only those are read by
+  the shadow setup. In tree that skips 1.45M of 1.91M vertices (grass casts no shadow).
+
+All 25 headless hashes are unchanged; `tsan`: 39 tests and an 8-thread tree render without
+warnings. Tried and dropped: an exact "would emit nothing" pre-test in the caller (the setup's own
+clip-plane, snap, area and bounding-box tests on shared helpers) cost about what it saved, since
+accepted triangles then snap twice (shadow +2%, and main setup +2.5% from the refactor);
+writing shadow setups in place instead of copying from the clip buffer made no measurable
+difference.
+
+`tw_bench --scene <s> --threads 1,8 --frames 60` (+20 warmup), 1280×720, 4x MSAA, `headless`
+preset, before/after interleaved, median of 3 runs (shadow / transform, ms):
+
+| scene     | threads | before         | after          | shadow |
+|-----------|--------:|---------------:|---------------:|-------:|
+| tree      | 1       | 31.87 / 9.84   | 29.84 / 9.03   | −6.4%  |
+| tree      | 8       | 5.40 / 2.03    | 5.11 / 1.76    | −5.4%  |
+| knot      | 1       | 9.37 / 0.31    | 8.68 / 0.31    | −7.4%  |
+| knot      | 8       | 1.53 / 0.11    | 1.45 / 0.11    | −5.2%  |
+| jungle    | 1       | 42.21 / 3.85   | 40.73 / 3.57   | −3.5%  |
+| jungle    | 8       | 6.48 / 0.83    | 6.22 / 0.74    | −4.0%  |
+| sanctuary | 1       | 22.90 / 0.74   | 22.52 / 0.72   | −1.7%  |
+| sanctuary | 8       | 4.10 / 0.21    | 4.04 / 0.20    | −1.5%  |
+| castle    | 1       | 34.70 / 1.24   | 34.12 / 1.21   | −1.7%  |
+| castle    | 8       | 5.49 / 0.29    | 5.41 / 0.28    | −1.5%  |
+
+Frame at 8 threads: tree 45.31 → 44.79 ms (−1.1%), jungle 38.71 → 38.45, the others within 0.5%.
+The rest of tree's shadow setup is the arithmetic the exact output needs; its raster already uses
+the row-limited block kernel.

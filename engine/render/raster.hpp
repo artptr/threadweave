@@ -61,6 +61,10 @@ int clip_and_setup(const ClipVertex tri[3], const Viewport& vp, bool cull_backfa
 
 // Same clipping and setup, emitting only edges, bbox and depth (attributes are ignored).
 int clip_and_setup_depth(const ClipVertex tri[3], const Viewport& vp, bool cull_backfaces, DepthSetup* out);
+// The same for a triangle with w = 1 at every vertex (orthographic: sun shadow cascades), without
+// the perspective divides; identical output.
+int clip_and_setup_depth_ortho(const ClipVertex tri[3], const Viewport& vp, bool cull_backfaces,
+                               DepthSetup* out);
 
 // Conservative test: false only if the triangle cannot cover any pixel centre in the square
 // [px0, px0 + extent) x [py0, py0 + extent), or any sample within `sample_margin` sub-pixels of one.

@@ -225,7 +225,7 @@ void Pipeline::transform(std::span<const MeshInstance> instances, std::span<cons
                 if (seg.range < main_ranges)
                     seg.outcodes = vertex_outcodes(base + seg.begin, base + seg.end, cx_.data(), cy_.data(),
                                                    cz_.data(), cw_.data(), outcode_.data());
-                if (light_space)
+                if (light_space && range.casts) // only casting ranges are read by the shadow setup
                     light_space_range(shadow_.right, shadow_.up, shadow_.fwd, base + seg.begin,
                                       base + seg.end, wx_.data(), wy_.data(), wz_.data(), lx_.data(),
                                       ly_.data(), ld_.data());
@@ -550,7 +550,7 @@ void Pipeline::shadow_setup_and_bin(const Lighting& lighting) {
                                 std::min((d_far[c] - d[k]) * inv_range[c], 1.0f),
                                 1.0f,
                                 {}};
-                    const int n = clip_and_setup_depth(v, sun_vp, true, clipped);
+                    const int n = clip_and_setup_depth_ortho(v, sun_vp, true, clipped);
                     for (int s = 0; s < n; ++s) emit(clipped[s], c);
                 }
             }

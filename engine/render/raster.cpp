@@ -1,5 +1,6 @@
 #include "render/raster.hpp"
 
+#include "core/assert.hpp"
 #include "render/framebuffer.hpp"
 
 #include <algorithm>
@@ -56,15 +57,18 @@ TW_FORCEINLINE void make_plane(float out[3], float f0, float f1, float f2, float
     out[2] = (d2 * ex1 - d1 * ex2) * inv_det;
 }
 
-template <class Setup>
+// kOrtho: every vertex has w = 1 exactly (orthographic shadow maps), so 1 / w is 1 and the
+// divides, which sit on the path to the snapped vertices, are skipped: the same values.
+template <class Setup, bool kOrtho = false>
 bool setup_triangle(const ClipVertex* const in[3], const Viewport& vp, bool cull_backfaces, u32 material,
                     Setup& t) {
     const ClipVertex* v[3] = {in[0], in[1], in[2]};
     float inv_w[3];
     i32 X[3], Y[3];
     for (int k = 0; k < 3; ++k) {
+        TW_ASSERT(!kOrtho || v[k]->w == 1.0f);
         if (!(v[k]->w > 1e-7f)) return false;
-        inv_w[k] = 1.0f / v[k]->w;
+        inv_w[k] = kOrtho ? 1.0f : 1.0f / v[k]->w;
         const float sx = (v[k]->x * inv_w[k] * 0.5f + 0.5f) * float(vp.width);
         const float sy = (0.5f - v[k]->y * inv_w[k] * 0.5f) * float(vp.height);
         X[k] = static_cast<i32>(std::floor(sx * float(kSubpixel) + 0.5f));
@@ -131,7 +135,7 @@ bool setup_triangle(const ClipVertex* const in[3], const Viewport& vp, bool cull
     return true;
 }
 
-template <class Setup>
+template <class Setup, bool kOrtho = false>
 int clip_and_setup_impl(const ClipVertex tri[3], const Viewport& vp, bool cull_backfaces, u32 material,
                         Setup* out) {
     const float gx = vp.guard_x, gy = vp.guard_y;
@@ -153,7 +157,7 @@ int clip_and_setup_impl(const ClipVertex tri[3], const Viewport& vp, bool cull_b
 
     if (outside_mask == 0) {
         const ClipVertex* v[3] = {&tri[0], &tri[1], &tri[2]};
-        return setup_triangle(v, vp, cull_backfaces, material, out[0]) ? 1 : 0;
+        return setup_triangle<Setup, kOrtho>(v, vp, cull_backfaces, material, out[0]) ? 1 : 0;
     }
 
     // Sutherland-Hodgman against only the planes some vertex is outside of.
@@ -180,7 +184,8 @@ int clip_and_setup_impl(const ClipVertex tri[3], const Viewport& vp, bool cull_b
     int count = 0;
     for (int i = 1; i + 1 < n; ++i) {
         const ClipVertex* v[3] = {&src[0], &src[i], &src[i + 1]};
-        if (setup_triangle(v, vp, cull_backfaces, material, out[count])) ++count;
+        // Clipped vertices keep w = 1 under kOrtho: 1 + (1 - 1) * t.
+        if (setup_triangle<Setup, kOrtho>(v, vp, cull_backfaces, material, out[count])) ++count;
     }
     return count;
 }
@@ -194,6 +199,11 @@ int clip_and_setup(const ClipVertex tri[3], const Viewport& vp, bool cull_backfa
 
 int clip_and_setup_depth(const ClipVertex tri[3], const Viewport& vp, bool cull_backfaces, DepthSetup* out) {
     return clip_and_setup_impl(tri, vp, cull_backfaces, 0u, out);
+}
+
+int clip_and_setup_depth_ortho(const ClipVertex tri[3], const Viewport& vp, bool cull_backfaces,
+                               DepthSetup* out) {
+    return clip_and_setup_impl<DepthSetup, true>(tri, vp, cull_backfaces, 0u, out);
 }
 
 bool triangle_may_cover(const DepthSetup& t, i32 px0, i32 py0, i32 extent, i32 sample_margin) {
