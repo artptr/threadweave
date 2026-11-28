@@ -657,6 +657,7 @@ void Pipeline::raster_and_shade(Framebuffer& fb, ShadeFrame& shade) {
     double* tile_cpu_ms = tile_cpu_ms_.data();
     u32* tile_shaded = tile_shaded_.data();
     u32* tile_fragments = tile_fragments_.data();
+    const bool depth_bounds = shade.lighting.depth_bounds;
 
     auto raster_tile = [&](u32 tile) {
         const i32 x0 = i32(tile % tiles_x * kTileSize);
@@ -664,19 +665,30 @@ void Pipeline::raster_and_shade(Framebuffer& fb, ShadeFrame& shade) {
         // Block-linear, kTilePixels contiguous per sample plane.
         float* depth[kMaxSamples];
         u32* vis[kMaxSamples];
+        // Lighting::depth_bounds: per-sample lower bounds on each block's stored depth, job-local
+        // like the tile itself.
+        float block_min_store[kMaxSamples][kTileBlocks];
+        float* block_min[kMaxSamples];
         Stopwatch sw;
         for (u32 s = 0; s < samples; ++s) {
             depth[s] = fb.tile_sample_depth(tile, s);
             vis[s] = fb.tile_sample_visibility(tile, s);
             std::fill_n(depth[s], kTilePixels, 0.0f);
             std::fill_n(vis[s], kTilePixels, kNoTriangle);
+            block_min[s] = block_min_store[s];
+            if (depth_bounds) std::fill_n(block_min[s], kTileBlocks, 0.0f);
         }
         for (u32 c = 0; c < chunks_; ++c) {
             const std::vector<u32>& bin = bins_[usize(c) * tiles + tile];
             const TriSetup* setups = chunk_ptrs_[c];
-            for (const u32 local : bin)
-                raster_triangle_samples_in_tile(setups[local], make_tri_id(c, local), x0, y0, samples, depth,
-                                                vis);
+            if (depth_bounds)
+                for (const u32 local : bin)
+                    raster_triangle_samples_in_tile_bounded(setups[local], make_tri_id(c, local), x0, y0,
+                                                            samples, depth, vis, block_min);
+            else
+                for (const u32 local : bin)
+                    raster_triangle_samples_in_tile(setups[local], make_tri_id(c, local), x0, y0, samples,
+                                                    depth, vis);
         }
         // Transparent triangles after all opaque ones: they test against the finished opaque depth
         // and never write it. Bins in chunk order, though the lists do not depend on it.

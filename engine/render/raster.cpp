@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <type_traits>
 #include <utility>
 
@@ -325,9 +326,37 @@ TW_FORCEINLINE bool classify_block(const DepthSetup& t, const i64 (&e)[3], const
 
 // Rasterizes into kSamples planes (see TileSpan). Per sample the edge constants shift by exact
 // integers and the depth plane is evaluated at the shifted point.
-template <bool kWriteId, u32 kSamples>
+// Hierarchical depth reject (see raster_triangle_samples_in_tile_bounded): whether the
+// triangle's depth over rows y_first..y_last of a block, z_block + dzdx x + dzdy y for x in 0..7,
+// stays at or behind `bound`, so that no sample can pass the GREATER test. The plane is evaluated
+// at the four corners (rounding is monotone, so the per-pixel values lie between them up to how
+// the compiler fuses the multiply-adds) and raised by a relative 2^-19, far more than that.
+TW_FORCEINLINE bool block_occluded(float z_block, float dzdx, float dzdy, i32 y_first, i32 y_last,
+                                   float bound) {
+    const float x1 = float(kBlockSize - 1), ya = float(y_first), yb = float(y_last);
+    const float zmax = std::max(std::max(z_block + dzdy * ya, z_block + dzdx * x1 + dzdy * ya),
+                                std::max(z_block + dzdy * yb, z_block + dzdx * x1 + dzdy * yb));
+    return zmax + std::fabs(zmax) * (1.0f / 524288.0f) <= bound;
+}
+
+// Smallest depth stored in one 8x8 block. Depths are never negative (cleared to 0, only ever
+// raised), so their bit patterns order like the values: a fixed-trip integer min, which
+// vectorizes (a float one is a chain of dependent selects without fast-math).
+TW_FORCEINLINE float block_min_depth(const float* TW_RESTRICT d) {
+    u32 bits[kBlockPixels];
+    std::memcpy(bits, d, sizeof bits);
+    u32 m = ~0u;
+    for (u32 i = 0; i < kBlockPixels; ++i) m = std::min(m, bits[i]);
+    float r;
+    std::memcpy(&r, &m, sizeof r);
+    return r;
+}
+
+// kBounds: keep and use block_min (a separate instantiation, so the plain path is unchanged: the
+// bookkeeping costs more than it saves in scenes of small triangles).
+template <bool kWriteId, u32 kSamples, bool kBounds = false>
 void raster_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float* const* tile_depth,
-                    u32* const* tile_visibility) {
+                    u32* const* tile_visibility, float* const* block_min = nullptr) {
     const TileSpan<kSamples> span = tile_span<kSamples>(t, tile_x0, tile_y0);
     const i32 x_end = span.x_end, y_end = span.y_end;
 
@@ -370,6 +399,11 @@ void raster_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float
                 bool accept;
                 if (!classify_block(t, e, span.dc[s], be, accept)) continue;
                 const float z_block = depth_at(t, float(bx) + span.sx[s], float(by) + span.sy[s]);
+                if constexpr (kBounds) {
+                    if (block_occluded(z_block, t.z[1], t.z[2], y_first, y_last,
+                                       block_min[s][block / kBlockPixels]))
+                        continue;
+                }
                 u32* vis = kWriteId ? tile_visibility[s] + block : nullptr;
                 if (accept)
                     raster_block<false, kWriteId>(z_block, t.z[1], t.z[2], id, be, y_first, y_last,
@@ -377,6 +411,8 @@ void raster_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float
                 else
                     raster_block<true, kWriteId>(z_block, t.z[1], t.z[2], id, be, y_first, y_last,
                                                  tile_depth[s] + block, vis);
+                if constexpr (kBounds)
+                    block_min[s][block / kBlockPixels] = block_min_depth(tile_depth[s] + block);
             }
         }
     }
@@ -480,6 +516,16 @@ void raster_triangle_samples_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i
         raster_in_tile<true, 1>(t, id, tile_x0, tile_y0, tile_depth, tile_visibility);
     else
         raster_in_tile<true, kMaxSamples>(t, id, tile_x0, tile_y0, tile_depth, tile_visibility);
+}
+
+void raster_triangle_samples_in_tile_bounded(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0,
+                                             u32 samples, float* const* tile_depth,
+                                             u32* const* tile_visibility, float* const* block_min) {
+    if (samples == 1)
+        raster_in_tile<true, 1, true>(t, id, tile_x0, tile_y0, tile_depth, tile_visibility, block_min);
+    else
+        raster_in_tile<true, kMaxSamples, true>(t, id, tile_x0, tile_y0, tile_depth, tile_visibility,
+                                                block_min);
 }
 
 void raster_depth_in_tile(const DepthSetup& t, i32 tile_x0, i32 tile_y0, float* tile_depth) {

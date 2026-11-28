@@ -79,7 +79,15 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      is at most 3×3 pixels skip the blocks and test those pixels directly with the same exact edge
      functions and depth expression (output is identical). Each block is 64 consecutive elements
      (block-linear layout), so the kernel is one flat 64-trip loop in 32-bit lanes with branch-free
-     selects, which auto-vectorizes at full width. Depth test is reverse-Z GREATER.
+     selects, which auto-vectorizes at full width. Depth test is reverse-Z GREATER. The kernel
+     runs over only the block rows inside the triangle's bounding box.
+   - With `Lighting::depth_bounds` (castle) the tile job also keeps, per sample, a lower bound on
+     the depth stored in each block (0 when cleared; recomputed after each kernel run as a
+     vectorized integer min over the block's depth bits) and skips a block when the triangle's
+     depth plane over the rows it covers, evaluated at their corners with a small margin, is not
+     nearer than that bound: no sample there could pass. Its own entry point
+     (`raster_triangle_samples_in_tile_bounded`) and template instantiation, so scenes without it
+     run the plain path unchanged; it pays only where large triangles hide each other.
    - Visibility buffer: raster writes only depth + a triangle id (`chunk << 22 | local`). Overdraw
      therefore costs a depth compare and two stores, never shading.
    - `shade_tile` resolves each visible pixel once: perspective-correct attributes from the plane

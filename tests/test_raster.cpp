@@ -202,3 +202,65 @@ TW_TEST(raster_msaa_samples_match_shifted_single_sample) {
     TW_EXPECT(mismatches == 0);
     TW_EXPECT(sliver_samples == 1);
 }
+
+// Lighting::depth_bounds only skips work: rasterizing many overlapping triangles at random depths
+// (sloped, partly hidden, some covering whole blocks) gives exactly the same depth and visibility
+// in every sample with block bounds as without.
+TW_TEST(raster_depth_bounds_do_not_change_output) {
+    Framebuffer plain(kSize, kSize, kMaxSamples), bounded(kSize, kSize, kMaxSamples);
+    const Viewport vp = Viewport::make(kSize, kSize, kMaxSamples);
+    float* depth_a[kMaxSamples];
+    u32* vis_a[kMaxSamples];
+    float* depth_b[kMaxSamples];
+    u32* vis_b[kMaxSamples];
+    float block_min_store[kMaxSamples][kTileBlocks];
+    float* block_min[kMaxSamples];
+    for (u32 s = 0; s < kMaxSamples; ++s) {
+        depth_a[s] = plain.tile_sample_depth(0, s);
+        vis_a[s] = plain.tile_sample_visibility(0, s);
+        depth_b[s] = bounded.tile_sample_depth(0, s);
+        vis_b[s] = bounded.tile_sample_visibility(0, s);
+        std::fill_n(depth_a[s], kTilePixels, 0.0f);
+        std::fill_n(vis_a[s], kTilePixels, kNoTriangle);
+        std::fill_n(depth_b[s], kTilePixels, 0.0f);
+        std::fill_n(vis_b[s], kTilePixels, kNoTriangle);
+        block_min[s] = block_min_store[s];
+        std::fill_n(block_min[s], kTileBlocks, 0.0f);
+    }
+    u32 rng = 12345u;
+    auto rnd = [&] {
+        rng = rng * 1664525u + 1013904223u;
+        return double(rng >> 8) / double(1u << 24);
+    };
+    for (u32 i = 0; i < 400; ++i) {
+        // Mostly large triangles (they fill blocks, so later ones get rejected), some small.
+        const double size = i % 4 == 0 ? 6.0 : 70.0;
+        const double cx = rnd() * kSize, cy = rnd() * kSize;
+        ClipVertex v[3];
+        for (int k = 0; k < 3; ++k) {
+            v[k] = at_pixel(cx + (rnd() - 0.5) * size, cy + (rnd() - 0.5) * size);
+            v[k].z = float(0.05 + 0.9 * rnd()); // w = 1: NDC depth, sloped per vertex
+        }
+        TriSetup out[kMaxClippedTriangles];
+        const int n = clip_and_setup(v, vp, false, 0, out);
+        for (int k = 0; k < n; ++k) {
+            raster_triangle_samples_in_tile(out[k], i + 1, 0, 0, kMaxSamples, depth_a, vis_a);
+            raster_triangle_samples_in_tile_bounded(out[k], i + 1, 0, 0, kMaxSamples, depth_b, vis_b,
+                                                    block_min);
+        }
+    }
+    int depth_mismatches = 0, vis_mismatches = 0, covered = 0;
+    for (u32 s = 0; s < kMaxSamples; ++s)
+        for (u32 i = 0; i < kTilePixels; ++i) {
+            depth_mismatches += depth_a[s][i] != depth_b[s][i];
+            vis_mismatches += vis_a[s][i] != vis_b[s][i];
+            covered += vis_a[s][i] != kNoTriangle;
+        }
+    TW_EXPECT(depth_mismatches == 0);
+    TW_EXPECT(vis_mismatches == 0);
+    TW_EXPECT(covered > int(kTilePixels)); // the triangles do overlap and fill the tile
+    int raised = 0; // blocks whose bound rose above the cleared depth: rejects were possible
+    for (u32 s = 0; s < kMaxSamples; ++s)
+        for (u32 b = 0; b < kTileBlocks; ++b) raised += block_min[s][b] > 0.0f;
+    TW_EXPECT(raised > int(kTileBlocks));
+}

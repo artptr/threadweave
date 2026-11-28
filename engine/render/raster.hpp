@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "render/framebuffer.hpp"
 
 namespace tw {
 
@@ -77,11 +78,23 @@ bool triangle_may_cover(const DepthSetup& t, i32 px0, i32 py0, i32 extent, i32 s
 void raster_triangle_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float* tile_depth,
                              u32* tile_visibility);
 
+// 8x8 blocks per tile: the size of one per-sample `block_min` plane (below).
+inline constexpr u32 kTileBlocks = kTilePixels / kBlockPixels;
+
 // Multisampled variant: `samples` (1 or kMaxSamples) planes per tile, sample s at the pixel centre
 // plus sample_offsets(samples)[s] / 16. Same exact edge functions and depth expression per sample
 // as the single-sample path (samples == 1 gives identical output). Planes are block-linear tiles.
 void raster_triangle_samples_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, u32 samples,
                                      float* const* tile_depth, u32* const* tile_visibility);
+
+// The same with hierarchical depth bounds (Lighting::depth_bounds). `block_min`: per sample
+// kTileBlocks floats, all 0 when the tile's depth is cleared and then left to these calls, a
+// lower bound on the depth stored in each 8x8 block (in block-linear order). A block where the
+// triangle cannot be nearer than that is skipped. Identical output, less work where large
+// triangles hide each other; a separate entry point, so the plain path is unchanged.
+void raster_triangle_samples_in_tile_bounded(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0,
+                                             u32 samples, float* const* tile_depth,
+                                             u32* const* tile_visibility, float* const* block_min);
 
 // Depth-only variant (shadow maps): depth test GREATER, writes depth only.
 void raster_depth_in_tile(const DepthSetup& t, i32 tile_x0, i32 tile_y0, float* tile_depth);

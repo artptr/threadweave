@@ -236,6 +236,11 @@ struct Lighting {
     float point_scatter_reach = 0.5f;
     float exposure = 1.0f;
     float time = 0.0f;            // seconds; animates procedural materials (water)
+    // Raster: keep a lower bound on the depth stored in each 8x8 block and skip blocks a triangle
+    // cannot be nearer than (raster_triangle_samples_in_tile_bounded). Same pixels; pays where
+    // large triangles hide each other (castle: walls behind walls, raster about -40%), costs where
+    // small ones dominate (tree, knot: +4-12%), so it is the scene's choice.
+    bool depth_bounds = false;
 
     PointLight points[kMaxPointLights];
     u32 point_count = 0;

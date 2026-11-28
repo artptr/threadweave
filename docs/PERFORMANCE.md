@@ -860,3 +860,36 @@ per-point body 914 in interior pixels (`shade_tile`) and 761 in edge pixels
 
 Larger savings change pixels (fewer noise octaves or cheaper leaf variation, a cheaper sun filter,
 clouds at a lower rate), as in `tree`.
+
+### 2026-11-29 — `castle` raster: hierarchical depth bounds as an opt-in
+
+The per-block depth bounds tried for jungle (entry above) cut castle's raster by ~40% but slowed
+scenes of small triangles, partly through the larger shared raster code. They are now opt-in per
+scene, `Lighting::depth_bounds`, with castle turning them on (walls, towers and floors hide each
+other in large triangles), behind their own entry point `raster_triangle_samples_in_tile_bounded`
+and template instantiation (`raster_in_tile<..., kBounds = true>`): the plain entry point and its
+code are as before, and the pipeline picks one per tile. The tile job keeps the per-sample bounds
+on its stack (64 floats per sample, cleared with the tile). A first version that passed an optional
+pointer through the plain entry point still cost tree and knot 1–2% of raster cpu; the separate
+entry point brought them back to the baseline (tree 64.21/64.25/64.29 → 64.31/64.32/64.18 ms).
+
+All 25 headless hashes are unchanged; a new test (`raster_depth_bounds_do_not_change_output`)
+rasterizes 400 overlapping triangles at random depths with 4x MSAA and compares every sample's
+depth and visibility with and without bounds (and that the bounds did rise); `tsan`: 40 tests
+and an 8-thread castle render without warnings.
+
+`tw_bench --scene <s> --threads 1,8 --frames 60` (+20 warmup), 1280×720, 4x MSAA, `headless`
+preset, before/after interleaved, median of 3 runs (frame / raster cpu, ms):
+
+| scene     | threads | before         | after          |
+|-----------|--------:|---------------:|---------------:|
+| castle    | 1       | 260.72 / 16.51 | 252.82 / 9.38  |
+| castle    | 8       | 35.63 / 17.92  | 34.64 / 10.14  |
+| jungle    | 8       | 38.26 / 68.90  | 38.48 / 69.09  |
+| sanctuary | 8       | 22.62 / 21.89  | 22.63 / 21.94  |
+| tree      | 8       | 44.58 / 69.07  | 44.54 / 69.03  |
+| knot      | 8       | 11.09 / 10.47  | 11.27 / 10.54  |
+
+Castle: raster cpu −43%, frame −3.0% at 1 thread and −2.8% at 8. The other scenes do not use the
+bounds and are within run-to-run noise (knot at 1 thread: 77.96 → 77.93 ms; its 8-thread "after"
+median includes one slower run, 11.59 ms).
