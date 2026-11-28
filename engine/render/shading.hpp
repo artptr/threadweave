@@ -103,6 +103,12 @@ struct MaterialDesc {
     Blend blend = Blend::kOpaque;
     float opacity = 1.0f;   // kAlpha / kAdditive weight (kGlass derives its own transmission)
     bool two_sided = false; // back faces are drawn too, shaded with the normal facing the eye
+    // With MSAA, an edge pixel shades adjacent triangles of this material that continue one
+    // surface once instead of once each (see resolve_edge_pixel in shading.cpp). For dense meshes
+    // of tiny triangles whose shading has no feature along triangle edges (grass, leaves, finely
+    // tessellated terrain), where most pixels are edge pixels. Off by default: elsewhere shading
+    // every triangle keeps rim lights, snow lines and the checker's tile edges smooth.
+    bool merge_edges = false;
 };
 
 constexpr bool is_transparent(const MaterialDesc& m) {

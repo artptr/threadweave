@@ -1360,24 +1360,65 @@ TW_FORCEINLINE void sample_centroid(u32 mask, i32 px, i32 py, float& sx, float& 
     sy = float(py) + (0.5f + float(oy) * inv);
 }
 
+// Whether two triangles continue one surface at screen point (sx, sy): the same material, one
+// with MaterialDesc::merge_edges, the same depth (to kSameSurfaceDepth, relative) and normals
+// within ~8 degrees. Adjacent triangles of one mesh pass; crossing blades, leaves or a blade
+// against the ground it stands on do not. Compares
+// the screen-linear depth planes and the unnormalized normal planes (attr/w: every component of
+// one triangle's is scaled by the same 1/w), so no divide or square root.
+inline constexpr float kSameSurfaceDepth = 0.002f;
+inline constexpr float kSameSurfaceCos2 = 0.98f; // cos^2 of the largest normal angle (~8 degrees)
+TW_FORCEINLINE bool same_surface(const ShadeFrame& f, const TriSetup& a, const TriSetup& b, float sx,
+                                 float sy) {
+    if (a.material != b.material || !f.lighting.materials[a.material].merge_edges) return false;
+    const float ax = sx - a.ox, ay = sy - a.oy, bx = sx - b.ox, by = sy - b.oy;
+    auto plane = [](const float p[3], float x, float y) { return p[0] + p[1] * x + p[2] * y; };
+    const float za = plane(a.z, ax, ay), zb = plane(b.z, bx, by);
+    if (!(std::fabs(za - zb) <= kSameSurfaceDepth * std::max(za, zb))) return false;
+    const Vec3 na{plane(a.attr[0], ax, ay), plane(a.attr[1], ax, ay), plane(a.attr[2], ax, ay)};
+    const Vec3 nb{plane(b.attr[0], bx, by), plane(b.attr[1], bx, by), plane(b.attr[2], bx, by)};
+    const float d = dot(na, nb);
+    return d > 0.0f && d * d > kSameSurfaceCos2 * dot(na, na) * dot(nb, nb);
+}
+
 // Pixel whose kMaxSamples samples see more than one triangle (or triangle and sky). Groups the
 // samples by triangle, shades each group once at the centroid of its samples (inside its
 // triangle), and averages the tonemapped results by coverage. Fixed sample order keeps it
 // deterministic. Every triangle edge is resolved this way, including edges inside one smooth mesh:
 // shading is then supersampled where it changes fastest (rim light at silhouettes, the snow line
 // on ridges) and colour edges that follow triangle edges (the checker floor) are smoothed too.
+// Except for materials with MaterialDesc::merge_edges: a group whose triangle continues the
+// surface of an earlier group's (same_surface at the pixel centre) is shaded with it, weighted by
+// both coverages. In the tree scene's grass, leaves and ground that saves ~15% of all evaluations;
+// silhouettes, crossings and material boundaries there stay supersampled.
 // Returns the colour and adds the number of shading evaluations to `shaded`.
 TW_NOINLINE u32 resolve_edge_pixel(const ShadeFrame& f, const TriSetup* const* chunk_setups,
                                    const PointConsts& pc, const u32 (&ids)[kMaxSamples], i32 px, i32 py,
                                    const u8* lut, u32& shaded) {
     const SampleGroups<kMaxSamples> g = group_samples<kMaxSamples>(ids);
+    u32 cover[kMaxSamples]; // samples of group k and of the groups merged into it (0: merged away)
+    for (u32 k = 0; k < g.count; ++k) cover[k] = g.mask[k];
+    const float cx = float(px) + 0.5f, cy = float(py) + 0.5f;
+    for (u32 k = 1; k < g.count; ++k) {
+        if (g.id[k] == kNoTriangle) continue;
+        const TriSetup& tk = tri_setup(chunk_setups, g.id[k]);
+        for (u32 j = 0; j < k; ++j) {
+            if (cover[j] == 0 || g.id[j] == kNoTriangle) continue;
+            if (same_surface(f, tri_setup(chunk_setups, g.id[j]), tk, cx, cy)) {
+                cover[j] |= cover[k];
+                cover[k] = 0;
+                break;
+            }
+        }
+    }
     const float exposure = f.lighting.exposure;
     Vec3 acc{};
     for (u32 k = 0; k < g.count; ++k) {
+        if (cover[k] == 0) continue;
         float sx, sy;
         sample_centroid<kMaxSamples>(g.mask[k], px, py, sx, sy);
         const Vec3 c = shade_point<false>(f, chunk_setups, pc, g.id[k], sx, sy, px, py);
-        acc += tonemap3(c, exposure) * float(std::popcount(g.mask[k]));
+        acc += tonemap3(c, exposure) * float(std::popcount(cover[k]));
         ++shaded;
     }
     return quantize(acc * (1.0f / float(kMaxSamples)), lut);

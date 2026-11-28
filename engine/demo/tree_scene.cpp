@@ -212,6 +212,10 @@ TreeScene::TreeScene()
     // Ripening seed heads and their stalks: the meadow's colours drawn towards straw.
     materials_[kMatGrassStalk] = materials_[kMatGrass];
     materials_[kMatGrassStalk].base = {1.6f, 1.3f, 1.0f};
+    // Everything here is a dense mesh of small triangles with nothing in its shading that follows
+    // triangle edges: edge pixels shade a surface's adjacent triangles once (~15% fewer shading
+    // evaluations; the ground alone accounts for half of that).
+    for (MaterialDesc& m : materials_) m.merge_edges = true;
 
     // --- Instances ----------------------------------------------------------------------------
     grass_first_ = kInstGroup0 + kPerGroup * u32(tree_.groups.size());

@@ -593,3 +593,41 @@ Tried and dropped, all bit-identical (castle, 1 thread, shade cpu, interleaved):
   fallback; 214 ms without). Switching the lookups off had suggested ~16 ns each, but in place they
   overlap with the surrounding work, while the lattice's corner checks and interpolation sit on
   every far-case evaluation.
+
+### 2026-11-28 — `tree`: edge pixels shade a surface's adjacent triangles once (opt-in)
+
+In `tree` 70% of shading evaluations came from MSAA edge pixels (451k edge pixels at t = 50 s,
+2.7 evaluations each), because blades, leaves and the finely tessellated ground put a triangle
+edge in most pixels. Half the same-pixel triangle pairs share a material, and when they also
+share depth and normal at the pixel centre they are adjacent triangles of one surface: 68% of
+those pairs shade within one code value of each other.
+
+New `MaterialDesc::merge_edges` (off by default): `resolve_edge_pixel` shades a sample group
+with an earlier group of the same material when their triangles agree at the pixel centre in
+depth (0.2%, from the screen-linear depth planes) and normal (~8°, from the unnormalized normal
+planes; no divide or square root), weighting it by both coverages. Silhouettes, crossings and
+material boundaries stay supersampled. This is the merge rejected under "4x MSAA" above, made
+opt-in: everywhere it re-aliased the knot's rim light, sanctuary's snow lines and the checker
+floor (it did again here at these tolerances), while in `tree` no difference is visible at
+normal scale. `tree` enables it for all its materials; per frame it saves ground 115k, leaves
+67k, grass and stalks 37k, bark 19k evaluations. Every other scene, and `tree` with `--msaa 1`,
+keeps its headless hashes; `tree` renders the same for 1, 3 and 10 threads.
+
+`tw_bench --scene <s> --threads 1,8 --frames 60` (+20 warmup), 1280×720, 4x MSAA, `headless`
+preset, before/after interleaved, median of 3 runs (frame ms / shade cpu ms):
+
+| scene     | threads | before          | after           | shade/px      |
+|-----------|--------:|----------------:|----------------:|--------------:|
+| tree      | 1       | 390.96 / 194.16 | 370.24 / 173.21 | 1.777 → 1.520 |
+| tree      | 8       | 64.92 / 203.48  | 61.34 / 179.02  | 1.777 → 1.520 |
+| castle    | 1       | 272.87 / 209.46 | 274.39 / 210.47 |               |
+| castle    | 8       | 38.05 / 219.15* | 37.83 / 218.09* |               |
+| jungle    | 1       | 322.36 / 139.00 | 321.35 / 139.46 |               |
+| jungle    | 8       | 48.33 / 146.91  | 48.18 / 147.44  |               |
+| sanctuary | 1       | 169.15 / 101.19 | 169.57 / 101.45 |               |
+| sanctuary | 8       | 26.04 / 110.79  | 25.77 / 109.68  |               |
+
+\* Castle at 8 threads: median of a separate 4-round interleaved rerun (frame ms before 38.07,
+38.02, 38.69, 38.00; after 38.00, 37.65, 42.89, 37.42). In the main run two "after" rounds came
+out 8% slower with raster cpu, which this change does not touch, 8% slower too. Raster cpu and
+the shadow pass are unchanged in every scene.

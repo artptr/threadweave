@@ -25,7 +25,8 @@ presenters, tests (fill rule, clipping, determinism), benchmark, CI.
       shading once per triangle per pixel at the sample centroid, resolve after tonemapping)
 - [ ] MSAA cost: one pass over a block for all four samples (shared depth/edge stepping),
       cheaper edge pixels (shade groups in a packet), merge same-surface edges for large coplanar
-      triangles only where shading is provably continuous
+      triangles only where shading is provably continuous (done per material, opt-in:
+      `MaterialDesc::merge_edges`, used by `tree`)
 - [ ] Shading anti-aliasing: filtered procedural patterns (checker, tiles) from screen-space
       derivatives of the attribute planes; temporal AA on top of MSAA for specular sparkle
 - [x] Screen-space ambient occlusion from the depth plane: half resolution, normals from the
@@ -60,7 +61,9 @@ presenters, tests (fill rule, clipping, determinism), benchmark, CI.
       The grass adds ~40% (shading: thin blades make most meadow pixels MSAA edge pixels, ~1.78
       shades per pixel instead of ~1.44; and shrinking layers still draw all their blades);
       shading one sample per pixel for grass-only pixels, or a cheaper stand-in for the far
-      layers (a few wide cards per tuft), would win much of it back
+      layers (a few wide cards per tuft), would win much of it back. Edge pixels now shade a
+      surface's adjacent triangles once (`merge_edges`: 1.78 → 1.52 shades per pixel, −5.5% frame
+      at 8 threads); crossing blades still shade each blade
 - [ ] `jungle` cost: per-cluster culling for the merged foliage (most of its 0.9M triangles are
       off-screen or behind the canopy), cheaper leaf shading (6 noise lookups per pixel), shadow
       proxies for palm fronds
