@@ -149,7 +149,9 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      ambient and the fill light; water and emissive materials ignore it. See 3c.
    - Point-light shadows (`point_visibility`) scale that light's diffuse and specular where it
      reaches the surface (n·l > 0): offset and bias grow with distance from the light (texel size
-     does), then one bilinear 2×2 lookup on the cube face the point falls on.
+     does), then one bilinear 2×2 lookup on the cube face the point falls on. A point light behind
+     the surface (n·l ≤ 0) adds no highlight either: the Blinn lobe can still be nonzero there,
+     and without a shadow lookup it would light silhouettes facing away from the light.
 
 3c. **Screen-space ambient occlusion** (`render/ssao.*`, `Lighting::ao`). AO reads depth across
    tile borders, so with AO on, stage 3 runs as four `parallel_for`s over tiles instead of one:

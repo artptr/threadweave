@@ -266,7 +266,8 @@ TW_FORCEINLINE bool sample_point_light(const PointLight& pl, Vec3 pos, PointSamp
 }
 
 // Diffuse + Blinn specular from the scene's point lights in `mask` (the tile's, see tile_lights).
-// Lights with a cube map are shadowed where they light the surface (n.l > 0).
+// A light behind the surface (n.l <= 0) adds neither diffuse nor a highlight; lights with a cube map
+// are shadowed where they light it.
 TW_FORCEINLINE Vec3 point_lights(const Lighting& L, const ShadowFrame& sf, u32 mask, Vec3 pos, Vec3 n, Vec3 v,
                                  Vec3 albedo, float spec_k) {
     Vec3 sum{};
@@ -275,9 +276,10 @@ TW_FORCEINLINE Vec3 point_lights(const Lighting& L, const ShadowFrame& sf, u32 m
         const PointLight& pl = L.points[i];
         PointSample p;
         if (!sample_point_light(pl, pos, p)) continue;
-        const float ndl = max0(dot(n, p.l));
+        const float ndl = dot(n, p.l);
+        if (!(ndl > 0.0f)) continue;
         float vis = 1.0f;
-        if (sf.point_depth[i] && ndl > 0.0f) {
+        if (sf.point_depth[i]) {
             vis = point_visibility(sf, sf.point_depth[i], pos - pl.position, p.d2 * p.inv_dist, n);
             if (vis == 0.0f) continue;
         }
