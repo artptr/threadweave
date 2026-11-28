@@ -243,6 +243,7 @@ Vec3 sky_color(const ShadeFrame& f, Vec3 dir, Vec3 key_dir) {
 
 TW_FORCEINLINE float fract(float x) { return x - std::floor(x); }
 
+float point_visibility_at(const ShadowFrame& s, const float* depth, Vec3 d);
 float point_visibility(const ShadowFrame& s, const float* depth, Vec3 d, float dist, Vec3 n);
 
 // Point light `pl` as seen from `pos`, with a smooth windowed inverse-square falloff that reaches
@@ -374,11 +375,10 @@ float sun_visibility(const ShadowFrame& s, Vec3 pos, Vec3 n) {
     return 1.0f;
 }
 
-// Lit fraction of a point light's cube map at light-relative position d, `dist` = |d| (receiver
-// normal n): offset along the normal and biased away from the light by amounts that grow with
-// distance (texel size does), then one bilinear 2x2 lookup on the face the point falls on.
-float point_visibility(const ShadowFrame& s, const float* depth, Vec3 d, float dist, Vec3 n) {
-    d += n * (s.point_offset * dist);
+// Lit fraction of a point light's cube map at light-relative position d: biased away from the
+// light by an amount that grows with distance (texel size does), then one bilinear 2x2 lookup on
+// the face the point falls on. No normal offset: for points in the air, like the halos'.
+float point_visibility_at(const ShadowFrame& s, const float* depth, Vec3 d) {
     const u32 face = cube_face_of(d);
     const CubeFace& cf = kCubeFaces[face];
     const float w = dot(cf.f, d);
@@ -388,6 +388,12 @@ float point_visibility(const ShadowFrame& s, const float* depth, Vec3 d, float d
     const usize face_texels = usize(s.point_resolution) * s.point_resolution;
     return shadow_pcf<1>(depth + face * face_texels, s.point_resolution, dot(cf.s, d) * inv,
                          dot(cf.u, d) * inv, s.point_near / wb);
+}
+
+// The same for a surface point, `dist` = |d|, receiver normal n: first offset along the normal by
+// an amount that grows with distance.
+float point_visibility(const ShadowFrame& s, const float* depth, Vec3 d, float dist, Vec3 n) {
+    return point_visibility_at(s, depth, d + n * (s.point_offset * dist));
 }
 
 const MaterialDesc kDefaultMaterials[] = {
@@ -1002,7 +1008,7 @@ TW_NOINLINE Vec3 point_scatter(const ShadeFrame& f, const PointConsts& pc, Vec3 
         if (f.shadow.point_depth[i]) {
             const Vec3 d = f.camera_pos + dir * std::clamp(tc, s0, s1) - pl.position;
             const float dl = length(d);
-            if (dl > 1e-3f) in *= point_visibility(f.shadow, f.shadow.point_depth[i], d, dl, Vec3{});
+            if (dl > 1e-3f) in *= point_visibility_at(f.shadow, f.shadow.point_depth[i], d);
         }
         sum += pl.color * in;
     }

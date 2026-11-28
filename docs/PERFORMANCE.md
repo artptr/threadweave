@@ -546,3 +546,50 @@ lies within one 8-texel block row (7 times in 8), derive the second column index
 1.2 ns faster per lookup in the microbenchmark, but castle shade cpu went 213.7 → 223.0 ms
 (1 thread, all 3 runs), likely a mispredicted branch on real cube-map lookups. The same branch for
 the 4×4 tent (fits a block 5 times in 8) gained nothing even in the microbenchmark.
+
+### 2026-11-28 — `castle` point lights: where the time goes; halo lookups without a normal offset
+
+Castle's point lights cost 44% of its shading. Measured by switching parts off (1 thread, shade cpu
+208 ms): point lighting 56 ms, of which cube-map lookups 31 ms (~2.7 per shaded point, ~11.6 ns
+each); halos 35 ms, of which lookups 22 ms (~1.4 per shaded point, ~16 ns each). The lookups are
+bound by their dependency chain (face selection, two divides, the 2×2 filter), not by memory:
+pointing every lookup at one 1.5 MB cube map instead of 16 saves only ~1.5%.
+
+Kept: halo lookups (`point_scatter`) call `point_visibility_at`, which skips the normal offset that
+`point_visibility` applies to surface points; halos passed a zero normal, three multiply-adds on
+the lookup's critical path for nothing. All 25 headless hashes are unchanged.
+
+`tw_bench --scene <s> --threads 1,8 --frames 60` (+20 warmup), 1280×720, 4x MSAA, `headless`
+preset, before/after interleaved, median of 3 runs (frame ms / shade cpu ms):
+
+| scene     | threads | before          | after           |
+|-----------|--------:|----------------:|----------------:|
+| castle    | 1       | 273.47 / 211.22 | 270.18 / 208.10 |
+| castle    | 8       | 38.43 / 222.62  | 37.68 / 217.32  |
+| sanctuary | 1       | 164.39 / 98.77  | 167.44 / 100.69 |
+| sanctuary | 8       | 24.66 / 104.86  | 24.56 / 104.55  |
+
+Jungle and tree (no point lights) are within ±1%. Sanctuary at 1 thread is 1–2% slower in all
+three runs and level at 8 threads; the change shortens code it runs, so this is likely code
+placement, the size of effect seen elsewhere in this pass.
+
+Tried and dropped, all bit-identical (castle, 1 thread, shade cpu, interleaved):
+- In-range light mask first, without branches, then loop over those lights: +4%. Neighbouring
+  pixels see the same lights in range, so the range branch predicts well.
+- Face coordinates by selects instead of the `kCubeFaces` table and three dot products (each face
+  axis is a signed unit vector, so the values are the same): +7% in place, although a
+  microbenchmark of the lookup alone shows no difference (12.3 ns both). Not explained.
+- No early exit on a shadow lookup that returns 0 (multiply by it instead): no change.
+- Leaving lights whose halo is faded to zero (camera inside it) out of the tile's halo mask: exact,
+  but castle's flythrough never brings the camera that close, so it never triggers.
+- Halo shadows at a quarter of the pixel rate (changes pixels). When the surface lies beyond the
+  view ray's closest point to the light, the halo's shadow lookup depends on the ray alone, so it
+  was taken on a per-tile lattice at every other pixel corner (filled on demand, shared values on
+  tile edges, deterministic) and interpolated. Plain interpolation stair-stepped sharp shaft edges
+  next to a near torch (up to 194 levels in a few hundred pixels); falling back to the exact lookup
+  where the four corners differ by more than 1/256 left at most 12 changed pixels per frame. It
+  removed 54% of halo lookups (1.22M → 0.56M per frame: 0.21M lattice fills, 0.34M rays ending in
+  front of the closest point, 5k edge fallbacks), yet castle shade cpu went 205 → 215 ms (with the
+  fallback; 214 ms without). Switching the lookups off had suggested ~16 ns each, but in place they
+  overlap with the surrounding work, while the lattice's corner checks and interpolation sit on
+  every far-case evaluation.
