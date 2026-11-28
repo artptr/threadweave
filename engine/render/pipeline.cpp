@@ -189,31 +189,55 @@ void Pipeline::transform(std::span<const MeshInstance> instances, std::span<cons
     if (light_space)
         for (AlignedArray<float>* s : {&lx_, &ly_, &ld_}) s->resize(vertices);
 
-    for (usize r = 0; r < ranges_.size(); ++r) {
-        InstanceRange& range = ranges_[r];
-        const MeshInstance& inst = instances[range.instance];
-        const Mat4 mvp = view_proj * inst.model;
-        const u32 base = range.first_vertex;
-        const bool main_view = r < instances.size(); // shadow proxies are never set up in the view
-        const u32 count = range.mesh->vertex_count();
-        if (chunk_outcodes_.size() < JobSystem::chunk_count(count, kVertexGrain))
-            chunk_outcodes_.resize(JobSystem::chunk_count(count, kVertexGrain));
-        jobs_.parallel_for(count, kVertexGrain, [&](u32 chunk, u32 begin, u32 end) {
-            transform_range(mvp, inst.model, *range.mesh, begin, end, base, cx_.data(), cy_.data(),
-                            cz_.data(), cw_.data(), wx_.data(), wy_.data(), wz_.data(), nx_.data(),
-                            ny_.data(), nz_.data());
-            if (main_view)
-                chunk_outcodes_[chunk] = vertex_outcodes(base + begin, base + end, cx_.data(), cy_.data(),
-                                                         cz_.data(), cw_.data(), outcode_.data());
-            if (light_space)
-                light_space_range(shadow_.right, shadow_.up, shadow_.fwd, base + begin, base + end,
-                                  wx_.data(), wy_.data(), wz_.data(), lx_.data(), ly_.data(), ld_.data());
-        });
-        if (main_view && count > 0) {
-            u32 all = ~0u;
-            for (u32 c = 0; c < JobSystem::chunk_count(count, kVertexGrain); ++c) all &= chunk_outcodes_[c];
-            range.offscreen = all != 0;
+    // One parallel_for for all ranges: they are cut into segments of at most kVertexGrain vertices,
+    // and consecutive segments packed into pieces of at most kVertexGrain (scenes such as `tree`
+    // have thousands of small ranges, and a parallel_for per range cost more than its work). The
+    // partition depends only on the vertex counts, and every vertex gets the same math as before.
+    range_mvp_.resize(ranges_.size());
+    segments_.clear();
+    piece_first_.clear();
+    u32 piece_fill = kVertexGrain; // a full piece: the first segment starts a new one
+    for (u32 r = 0; r < ranges_.size(); ++r) {
+        range_mvp_[r] = view_proj * instances[ranges_[r].instance].model;
+        const u32 count = ranges_[r].mesh->vertex_count();
+        for (u32 b = 0; b < count; b += kVertexGrain) {
+            const u32 e = std::min(count, b + kVertexGrain);
+            if (piece_fill + (e - b) > kVertexGrain) {
+                piece_first_.push_back(u32(segments_.size()));
+                piece_fill = 0;
+            }
+            segments_.push_back({r, b, e, 0});
+            piece_fill += e - b;
         }
+    }
+    const u32 pieces = u32(piece_first_.size());
+    piece_first_.push_back(u32(segments_.size()));
+    const usize main_ranges = instances.size(); // shadow proxies are never set up in the view
+    jobs_.parallel_for(pieces, 1, [&](u32, u32 begin, u32 end) {
+        for (u32 p = begin; p < end; ++p)
+            for (u32 si = piece_first_[p]; si < piece_first_[p + 1]; ++si) {
+                TransformSegment& seg = segments_[si];
+                const InstanceRange& range = ranges_[seg.range];
+                const u32 base = range.first_vertex;
+                transform_range(range_mvp_[seg.range], instances[range.instance].model, *range.mesh,
+                                seg.begin, seg.end, base, cx_.data(), cy_.data(), cz_.data(), cw_.data(),
+                                wx_.data(), wy_.data(), wz_.data(), nx_.data(), ny_.data(), nz_.data());
+                if (seg.range < main_ranges)
+                    seg.outcodes = vertex_outcodes(base + seg.begin, base + seg.end, cx_.data(), cy_.data(),
+                                                   cz_.data(), cw_.data(), outcode_.data());
+                if (light_space)
+                    light_space_range(shadow_.right, shadow_.up, shadow_.fwd, base + seg.begin,
+                                      base + seg.end, wx_.data(), wy_.data(), wz_.data(), lx_.data(),
+                                      ly_.data(), ld_.data());
+            }
+    });
+    // A range is off screen when its vertices all share an outside plane: AND over its segments
+    // (in order; AND does not depend on it anyway). A range without vertices has no segments.
+    for (usize si = 0; si < segments_.size();) {
+        const u32 r = segments_[si].range;
+        u32 all = ~0u;
+        for (; si < segments_.size() && segments_[si].range == r; ++si) all &= segments_[si].outcodes;
+        if (r < main_ranges) ranges_[r].offscreen = all != 0;
     }
 }
 

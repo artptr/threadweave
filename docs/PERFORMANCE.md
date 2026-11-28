@@ -707,3 +707,28 @@ preset, before/after interleaved, median of 3 runs (frame / setup / shadow, ms):
 
 Transform is 3–11% slower (the outcode pass; tree 9.22 → 9.80 ms at 1 thread), and the shadow
 pass 0.4–2% slower at 1 thread: at 8 threads both setup passes win far more than that.
+
+### 2026-11-28 — transform: one parallel_for for all instance ranges
+
+Tree's transform took 9.8 ms at 1 thread and still 8.2 ms at 8: it ran one `parallel_for` per
+instance range, and tree has 5305 ranges (grass patches per tuft layer, limbs, leaf groups), most
+of a few hundred vertices, so the stage was fork-join overhead. `transform` now cuts the ranges
+into segments of at most `kVertexGrain` vertices, packs consecutive segments into pieces of at most
+`kVertexGrain`, and runs one `parallel_for` over the pieces. The partition depends only on the
+vertex counts; each vertex gets the same math (per-range `view_proj * model` computed once, as
+before), and each segment's outcode AND lands in its own slot, combined per range afterwards. All
+25 headless hashes are unchanged; `tsan`: 39 tests and an 8-thread tree render without warnings.
+
+`tw_bench --scene <s> --threads 1,8 --frames 60` (+20 warmup), 1280×720, 4x MSAA, `headless`
+preset, before/after interleaved, median of 3 runs (frame / transform, ms):
+
+| scene     | threads | before        | after         | frame   |
+|-----------|--------:|--------------:|--------------:|--------:|
+| tree      | 8       | 51.50 / 8.23  | 45.42 / 2.04  | −11.8%  |
+| jungle    | 8       | 39.37 / 1.36  | 38.71 / 0.82  | −1.7%   |
+| castle    | 8       | 36.21 / 0.59  | 35.81 / 0.28  | −1.1%   |
+| sanctuary | 8       | 23.00 / 0.43  | 22.76 / 0.21  | −1.0%   |
+| knot      | 8       | 11.31 / 0.11  | 11.25 / 0.11  | noise   |
+
+At 1 thread every scene is unchanged (tree 9.80 ms transform both ways). Knot has two ranges, so
+nothing changes there (one of its "before" runs came out 13% slower in every stage).

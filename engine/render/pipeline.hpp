@@ -122,7 +122,15 @@ private:
     AlignedArray<u8> outcode_; // main view: frustum planes each vertex is outside (vertex_outcodes)
 
     std::vector<InstanceRange> ranges_;
-    std::vector<u32> chunk_outcodes_; // per transform chunk of one range: AND of vertex outcodes
+    // Transform work (see transform): segments of ranges, packed into pieces of up to kVertexGrain
+    // vertices, one parallel_for over the pieces.
+    struct TransformSegment {
+        u32 range, begin, end; // mesh vertices [begin, end) of ranges_[range]
+        u32 outcodes;          // main-view ranges: AND of the segment's vertex outcodes
+    };
+    std::vector<TransformSegment> segments_;
+    std::vector<u32> piece_first_; // [piece] -> first segment, plus one past the last
+    std::vector<Mat4> range_mvp_;  // [range] -> view_proj * model
     u32 shadow_triangles_in_ = 0; // triangles over all ranges, proxies included
     u32 chunks_ = 0;
     std::vector<AlignedArray<TriSetup>> chunk_setups_; // [chunk] -> setups
