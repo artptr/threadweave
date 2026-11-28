@@ -842,3 +842,21 @@ slows tree and knot although their small triangles skip the bounds entirely, so 
 in the larger raster function itself. Only castle (walls behind walls) gains clearly, and raster
 is ~6% of its frame (frame −3%); worth revisiting only as an opt-in that leaves the shared kernel
 path untouched.
+
+### 2026-11-28 — `jungle` shading: where the time goes (nothing changed)
+
+Shading is about half of jungle's samples at 1 thread (sampling profile): leaves 981, the shared
+per-point body 914 in interior pixels (`shade_tile`) and 761 in edge pixels
+(`resolve_edge_pixel`), sun PCF 825, mossy stone 477, SSAO 392, cloudy sky 365, jungle ground 343,
+`sinf` and `expf` 244 together. No exact saving worth taking was found:
+
+- Leaves run two `sinf` and up to six 3D noises per evaluation. The clump noise already skips
+  itself where its weight fades to exactly 0; the normal-jitter noise (three `value_noise3`) could
+  do the same beyond 130 m, but only 3–12% of leaf evaluations are that far (t = 7, 50, 80 s), so
+  under 1% of shading.
+- The ground already skips its detail noises and its canopy noise where their weights are exactly
+  0; the mossy stone's noises feed terms whose weights never reach exactly 0.
+- The shared body's two `expf` (height fog) are both needed, and nothing else in it repeats.
+
+Larger savings change pixels (fewer noise octaves or cheaper leaf variation, a cheaper sun filter,
+clouds at a lower rate), as in `tree`.
