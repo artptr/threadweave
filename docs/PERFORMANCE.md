@@ -631,3 +631,35 @@ preset, before/after interleaved, median of 3 runs (frame ms / shade cpu ms):
 38.02, 38.69, 38.00; after 38.00, 37.65, 42.89, 37.42). In the main run two "after" rounds came
 out 8% slower with raster cpu, which this change does not touch, 8% slower too. Raster cpu and
 the shadow pass are unchanged in every scene.
+
+### 2026-11-28 — raster: block kernel over the bounding box's rows only
+
+Tree rasterizes ~693k triangle-tile pairs per frame at 4x MSAA. 36% take the small-triangle path
+(bounding box ≤ 3×3 pixels); the rest ran the 64-pixel block kernel 3.0M times (per block and
+sample), only 4.3k of them on a block fully inside the triangle: bounding boxes are mostly 5–25
+pixels, so each run tested 64 pixels for a triangle a few rows tall. `raster_block` now takes the
+rows of the block inside the triangle's bounding box (the bound the small path already relies on)
+and loops over just those rows' elements. It stays one flat loop with x and y derived from the
+index: nested row/column loops let the compiler round `dzdy * y` once per row instead of fusing it
+into a multiply-add, which changed depth bits (one of 25 headless hashes differed). As written,
+all 25 hashes are unchanged. `vecreport`: the kernel is vectorized at width 4 in all six variants
+(as a counted loop instead of fully unrolled, so fewer NEON instructions in the binary). Shadow
+maps use the same kernel (depth only) and gain a little too.
+
+`tw_bench --scene <s> --threads 1,8 --frames 60` (+20 warmup), 1280×720, 4x MSAA, `headless`
+preset, before/after interleaved, median of 3 runs (frame ms / raster cpu ms):
+
+| scene     | threads | before         | after          | frame  |
+|-----------|--------:|---------------:|---------------:|-------:|
+| tree      | 1       | 363.27 / 94.84 | 330.21 / 63.29 | −9.1%  |
+| tree      | 8       | 61.12 / 101.40 | 56.68 / 69.02  | −7.3%  |
+| jungle    | 1       | 313.36 / 89.16 | 284.49 / 63.26 | −9.2%  |
+| jungle    | 8       | 46.41 / 95.97  | 42.53 / 69.03  | −8.4%  |
+| knot      | 1       | 84.18 / 14.05  | 79.13 / 8.98   | −6.0%  |
+| knot      | 8       | 12.68 / 15.72  | 11.99 / 10.47  | −5.4%  |
+| sanctuary | 1       | 164.74 / 22.74 | 160.22 / 19.16 | −2.7%  |
+| sanctuary | 8       | 24.36 / 25.71  | 23.73 / 21.82  | −2.6%  |
+| castle    | 1       | 267.42 / 19.76 | 264.01 / 16.54 | −1.3%  |
+| castle    | 8       | 37.32 / 21.27  | 36.81 / 17.87  | −1.4%  |
+
+Shade cpu unchanged everywhere; shadow 0 to −7% (jungle 8.53 → 8.05 ms at 8 threads).

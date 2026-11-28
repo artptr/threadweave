@@ -218,20 +218,25 @@ struct BlockEdges {
     i32 e[3], a[3], b[3];
 };
 
-// One 8x8 block, stored as 64 consecutive elements (block-linear tile layout). One flat loop with
-// a fixed trip count, 32-bit lanes and branch-free selects: compilers auto-vectorize it at full
-// width. kEdgeTest=false is the trivially-accepted fast path (block fully inside the triangle).
-// kWriteId=false is the depth-only variant (shadow maps); `vis` is unused then.
-// z_block is the depth at the block's first sample point.
+// Rows y_first..y_last of one 8x8 block, stored as 64 consecutive elements (block-linear tile
+// layout): rows outside the triangle's bounding box are skipped (most triangles of dense meshes are
+// a few pixels tall). The row loop has a fixed trip count of 8, 32-bit lanes and branch-free
+// selects: compilers auto-vectorize it at full width. kEdgeTest=false is the trivially-accepted
+// fast path (block fully inside the triangle). kWriteId=false is the depth-only variant (shadow
+// maps); `vis` is unused then. z_block is the depth at the block's first sample point.
 template <bool kEdgeTest, bool kWriteId>
 TW_FORCEINLINE void raster_block(float z_block, float dzdx, float dzdy, u32 id, const BlockEdges& be,
-                                 float* TW_RESTRICT d, u32* TW_RESTRICT vis) {
+                                 i32 y_first, i32 y_last, float* TW_RESTRICT d, u32* TW_RESTRICT vis) {
     // Copy everything into locals: stores through `vis` (u32) may legally alias i32 fields of `be`,
     // which would force reloads every iteration and block vectorization.
     const i32 a0 = be.a[0], a1 = be.a[1], a2 = be.a[2];
     const i32 b0 = be.b[0], b1 = be.b[1], b2 = be.b[2];
     const i32 c0 = be.e[0], c1 = be.e[1], c2 = be.e[2];
-    for (u32 i = 0; i < kBlockPixels; ++i) {
+    // One flat loop over the rows' elements, x and y derived from the index as for a whole block:
+    // nested loops let the compiler round dzdy * y once per row instead of fusing it into a
+    // multiply-add with the rest of z, which changes depth bits.
+    const u32 i_end = u32(y_last + 1) * kBlockSize;
+    for (u32 i = u32(y_first) * kBlockSize; i < i_end; ++i) {
         const i32 x = i32(i % kBlockSize);
         const i32 y = i32(i / kBlockSize);
         const float z = z_block + dzdx * float(x) + dzdy * float(y);
@@ -343,6 +348,9 @@ void raster_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float
     }
 
     for (i32 by = span.y_begin; by <= y_end; by += kBlock) {
+        // Rows of this block within the bounding box: no sample of the others is inside (the same
+        // bound the small-triangle path above relies on).
+        const i32 y_first = std::max(py_begin - by, 0), y_last = std::min(y_end - by, kBlock - 1);
         for (i32 bx = span.x_begin; bx <= x_end; bx += kBlock) {
             i64 e[3];
             for (int k = 0; k < 3; ++k) e[k] = t.a[k] * bx + t.b[k] * by + t.c[k];
@@ -354,10 +362,11 @@ void raster_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float
                 const float z_block = depth_at(t, float(bx) + span.sx[s], float(by) + span.sy[s]);
                 u32* vis = kWriteId ? tile_visibility[s] + block : nullptr;
                 if (accept)
-                    raster_block<false, kWriteId>(z_block, t.z[1], t.z[2], id, be, tile_depth[s] + block,
-                                                  vis);
+                    raster_block<false, kWriteId>(z_block, t.z[1], t.z[2], id, be, y_first, y_last,
+                                                  tile_depth[s] + block, vis);
                 else
-                    raster_block<true, kWriteId>(z_block, t.z[1], t.z[2], id, be, tile_depth[s] + block, vis);
+                    raster_block<true, kWriteId>(z_block, t.z[1], t.z[2], id, be, y_first, y_last,
+                                                 tile_depth[s] + block, vis);
             }
         }
     }
