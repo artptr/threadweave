@@ -6,9 +6,11 @@
 #include "render/framebuffer.hpp"
 #include "render/mesh.hpp"
 #include "render/raster.hpp"
+#include "render/shadow_cache.hpp"
 #include "render/shading.hpp"
 #include "render/ssao.hpp"
 
+#include <array>
 #include <span>
 #include <vector>
 
@@ -27,6 +29,9 @@ struct MeshInstance {
     // A proxy should not extend beyond the mesh (inscribed), or it shadows the mesh's own surface.
     const Mesh* shadow_mesh = nullptr;
     bool casts_shadow = true; // false: neither the mesh nor shadow_mesh casts
+    // Static casters only (Pipeline::render's static_casters): a coarser stand-in cast in the
+    // cascades from ShadowSettings::far_from on. nullptr: the same as nearer.
+    const Mesh* shadow_mesh_far = nullptr;
 };
 
 struct Camera {
@@ -56,6 +61,8 @@ struct FrameStats {
     u32 transparent_tiles = 0; // tiles with transparent triangles binned
     u32 fragments = 0;         // transparent fragments kept (and shaded) over all pixels
     u32 transmit_tiles = 0;    // sun shadow tiles with coloured transmittance (ShadowSettings::transmit)
+    u32 shadow_cache_tiles = 0; // static shadow tiles rendered into the cache (ShadowSettings::cache_static)
+    double shadow_cache_ms = 0; // wall clock: rendering them (part of shadow_ms)
 };
 
 // Sort-middle tiled renderer:
@@ -81,10 +88,20 @@ struct FrameStats {
 // colour and a post pass (bloom, then tonemap and sRGB) fills the colour plane.
 class Pipeline {
 public:
-    explicit Pipeline(JobSystem& jobs) : jobs_(jobs) {}
+    explicit Pipeline(JobSystem& jobs) : jobs_(jobs), cache_(jobs) {}
 
+    // `static_casters`: casters that never move, for ShadowSettings::cache_static (ignored
+    // otherwise). They cast through shadow_mesh if set (else mesh) with back faces like stand-ins,
+    // never draw, and must not also cast through `instances`.
     void render(std::span<const MeshInstance> instances, const Camera& camera, const Lighting& lighting,
-                Framebuffer& fb);
+                Framebuffer& fb, std::span<const MeshInstance> static_casters = {});
+
+    // Capture mode: renders like `render` with the camera given, but instead of lit colour fills
+    // `out` (fb.width() x fb.height(), row out.stride) with each pixel's albedo, world shading
+    // normal and coverage (CapturePlanes). No shadows, AO, shafts, point lights, fog or bloom; only
+    // the materials and textures of `lighting` are used. For baking impostors at construction.
+    void capture(std::span<const MeshInstance> instances, const Camera& camera, const Lighting& lighting,
+                 Framebuffer& fb, const CapturePlanes& out);
 
     const FrameStats& stats() const { return stats_; }
     // Shadow cascades of the last frame (cascades == 0 if shadows were off); for tests and tools.
@@ -103,6 +120,7 @@ private:
         bool transparent; // binned into transparent_bins_
         bool cull;        // back faces are culled (not two-sided)
         bool transmits;   // a transparent caster of coloured sun shadows (ShadowSettings::transmit)
+        bool textured;    // MaterialDesc::texture >= 0: setups get a CardSetup
         // Main view: every vertex lies outside one and the same frustum plane, so every triangle
         // fails clip_and_setup's trivial reject. Setup skips the range (same result, no gathers).
         bool offscreen = false;
@@ -113,8 +131,8 @@ private:
     u32 triangle_grain(u32 triangles) const;
     void assign_fragment_slots(u32 tiles);
     FragmentTile fragment_tile(u32 slot);
-    void fit_shadow_cascades(const ShadowSettings& settings, Vec3 key_dir, const Camera& camera,
-                             float aspect);
+    void fit_shadow_cascades(const ShadowSettings& settings, Vec3 key_dir, const Camera& camera, float aspect,
+                             std::span<const MeshInstance> static_casters);
     void layout_shadow_maps(const ShadowSettings& settings, const Lighting& lighting);
     void shadow_setup_and_bin(const Lighting& lighting);
     void assign_transmit_slots();
@@ -125,6 +143,17 @@ private:
 
     JobSystem& jobs_;
     FrameStats stats_;
+    const CapturePlanes* capture_ = nullptr; // set during capture()
+    // Cached static shadows (ShadowSettings::cache_static): used this frame, each cascade's
+    // window, and how light space maps to each cascade's map NDC: x = (lx * s - ox) * k,
+    // y = (ly * s - oy) * k (uncached: s = 1, o = the centre, k = 1 / half extent, as before).
+    ShadowCache cache_;
+    bool caching_ = false;
+    ShadowCache::Window windows_[kMaxShadowCascades];
+    struct CascadeMap {
+        float s, ox, oy, k;
+    };
+    CascadeMap cascade_map_[kMaxShadowCascades];
 
     // Transformed vertices, SoA: clip position, world position, world normal.
     AlignedArray<float> cx_, cy_, cz_, cw_;
@@ -146,10 +175,16 @@ private:
     u32 chunks_ = 0;
     std::vector<AlignedArray<TriSetup>> chunk_setups_; // [chunk] -> setups
     std::vector<const TriSetup*> chunk_ptrs_;         // [chunk] -> chunk_setups_[chunk].data()
+    // [chunk] -> CardSetups of the chunk's textured setups, by local index (only chunks with any
+    // textured setup are filled; entries of untextured setups are left unspecified).
+    std::vector<AlignedArray<CardSetup>> chunk_cards_;
+    std::vector<const CardSetup*> card_ptrs_;
     std::vector<std::vector<u32>> bins_;              // [chunk * tiles + tile] -> local setup indices
     // Transparency: bins of transparent triangles (like bins_, used when any_transparent_), and for
     // each tile that has some, a slot of per-pixel fragment lists (FragmentTile).
     bool any_transparent_ = false;
+    bool any_textured_ = false; // some main-view range has a textured material (chunk_cards_)
+    bool any_cutout_ = false;   // some main-view range has a cutout material
     std::vector<std::vector<u32>> transparent_bins_;
     std::vector<u32> fragment_slot_; // [tile] -> slot, kNoSlot if the tile has no transparent bins
     u32 fragment_slots_ = 0;
@@ -198,6 +233,8 @@ private:
     AlignedArray<float> transmit_; // [slot][4][kTilePixels]: depth, r, g, b
 
     BloomChain bloom_;
+    std::array<u8, kGradedLutSize> graded_lut_{}; // sRGB table with the grade's contrast
+    float graded_contrast_ = -1.0f;               // contrast graded_lut_ was built for
 
     // Light shafts (Lighting::shafts), half resolution like the SSAO planes.
     AlignedArray<float> shaft_raw_[3], shaft_[3], shaft_depth_;

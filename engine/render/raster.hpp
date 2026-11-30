@@ -5,6 +5,8 @@
 
 namespace tw {
 
+class Texture;
+
 // Interpolated per-vertex attributes: world-space normal (3) + world-space position (3).
 inline constexpr int kAttrCount = 6;
 
@@ -95,6 +97,24 @@ void raster_triangle_samples_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i
 void raster_triangle_samples_in_tile_bounded(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0,
                                              u32 samples, float* const* tile_depth,
                                              u32* const* tile_visibility, float* const* block_min);
+
+// Alpha-tested ("cutout") coverage: a sample counts only where the texel of the triangle's
+// texture under it has alpha >= the texture's cutoff, so a card shows the silhouette painted on
+// it. Texture coordinates come from screen planes like TriSetup's attributes (relative to the
+// setup's origin ox, oy): u = plane(u_w) / plane(inv_w), likewise v. Each 8x8 block tests the
+// nearest texel of one mip level, chosen from the coordinates' derivatives at the block's centre;
+// per-sample tests antialias the silhouette like any edge.
+struct CutoutTest {
+    float u_w[3], v_w[3], inv_w[3];
+    const Texture* texture;
+};
+
+// raster_triangle_samples_in_tile (block_min nullptr) or its depth-bounds variant, with the
+// cutout test. Same edge functions and depth expression; a sample passing them still needs the
+// alpha test.
+void raster_cutout_samples_in_tile(const DepthSetup& t, const CutoutTest& cut, u32 id, i32 tile_x0, i32 tile_y0,
+                                   u32 samples, float* const* tile_depth, u32* const* tile_visibility,
+                                   float* const* block_min);
 
 // Depth-only variant (shadow maps): depth test GREATER, writes depth only.
 void raster_depth_in_tile(const DepthSetup& t, i32 tile_x0, i32 tile_y0, float* tile_depth);

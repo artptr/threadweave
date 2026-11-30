@@ -51,6 +51,23 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      which removes most acne without large biases. Casters should be closed meshes;
    - depth is clamped at the cascade's near end ("pancaking"), so casters between the light and the
      cascade, such as mountains, still occlude;
+   **Cached static shadows** (`ShadowSettings::cache_static`, `render/shadow_cache.*`): casters
+   that never move are passed apart (`Pipeline::render`'s `static_casters`, `Scene::static_casters`)
+   and their sun-cascade depth is kept between frames:
+   - each cascade gets a texel grid fixed in light space (texel size from the view slice's sphere
+     with a tile of margin) cut into 64×64 tiles; its window moves in whole tiles, and its depth
+     range spans the static casters (plus `caster_reach`) instead of following the view;
+   - the cache holds the window plus a one-tile ring, (T + 2)² slots addressed by global tile
+     modulo T + 2. Missing window tiles are rendered at once; ring tiles ahead of the window
+     `cache_prefetch` per frame. A tile is rendered from the static casters whose light-space
+     bounds overlap it (vertices transformed on demand, the usual ortho setup and depth raster),
+     in coordinates relative to a whole-tile origin with a power-of-two scale, which is exact: a
+     tile's depth is a pure function of its global tile and the casters, so a frame never depends
+     on the frames before it (tested by walking against rendering fresh);
+   - each frame's shadow raster starts a sun tile from its cached copy instead of 0 and adds the
+     frame's own (dynamic) casters, max depth as usual. A static caster may give
+     `shadow_mesh_far`, cast in cascades from `far_from` on;
+   - the lookups are unchanged: they select cascades by containment.
    Cube maps for point lights (`ShadowSettings::point_resolution` per face):
    - six reverse-Z perspective faces around the light (`kCubeFaces`), each a little wider than
      90° (NDC scaled by `ShadowFrame::point_scale`) so the filter has border texels at cube edges;
@@ -92,7 +109,9 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      top-left rule folded into the constant term, and float **plane equations** for depth, 1/w and
      attribute/w;
    - append the setup to the chunk's own array and its index to the chunk's per-tile bins
-     (multi-tile triangles are tested per tile). No atomics, no sharing between chunks.
+     (multi-tile triangles are tested per tile). No atomics, no sharing between chunks;
+   - for a textured material, also a `CardSetup` at the same local index in a parallel per-chunk
+     array (see 3g); untextured setups carry nothing extra.
 
 3. **Raster + shade** (`Pipeline::raster_and_shade`): `parallel_for` over 64×64 tiles, one job owns a
    tile. The tile's depth and visibility planes (32 KiB) stay in L1/L2.
@@ -118,10 +137,12 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      equations, then the triangle's `MaterialDesc` (from the scene's material table,
      `Lighting::materials`) picks a `ShadingModel`: metal, checker, terrain, animated water with sky
      reflection, tiled stone, foliage, matte, crystal, emissive, mossy masonry, jungle ground,
-     bump-mapped masonry, polished metal, wood, flame, glass, bark, meadow, grass.
+     bump-mapped masonry, polished metal, wood, flame, glass, bark, meadow, grass, textured (3g).
      Lighting is key + fill Blinn-Phong, hemispheric ambient (`Lighting::ambient_scale`) and up to
      16 windowed point lights; fog is exponential or analytic height fog with sun in-scattering,
-     ACES tonemap, 4096-entry sRGB LUT. Background pixels shade a procedural sky, optionally with
+     ACES tonemap, 4096-entry sRGB LUT. With `Lighting::fog_sky` the sky is fogged too, by the fog
+     a ray crosses on its way out (in closed form for height fog), so dense fog has no darker sky
+     showing behind the fogged distance. Background pixels shade a procedural sky, optionally with
      drifting cumulus (`Lighting::cloud_cover`, also seen in water reflections), or a night sky
      (`Lighting::stars`): stars on a grid over the faces of a cube around the viewer (one
      candidate per cell, away from the cell border so none is clipped), a faint Milky Way, and a
@@ -320,6 +341,49 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      undimmed by the glass (they are only known up to the opaque surface). The tile loop has an
      instantiation with and one without shafts, so scenes without them shade exactly as before.
 
+3g. **Textures, cutout cards and baked impostors** (`render/texture.*`, `MaterialDesc::texture`,
+   `MaterialDesc::cutout`, `Lighting::textures`, `Pipeline::capture`, `demo/impostor_bake.*`).
+   Everything else is procedural; textures exist so that geometry too dense to draw (a fir's
+   needles) can be drawn once, baked by the engine itself, and shown on cards.
+   - **Texture**: a mip chain of 8-bit planes: sRGB colour (decoded through a table), linear alpha
+     and optional normals in the surface's tangent frame (x along u, y along v, z out of the front
+     face). Built at construction from float planes: colour under fully transparent texels dilated
+     from their neighbours, mips averaged weighted by alpha, and alpha mips scaled so the fraction of
+     texels passing the cutoff matches level 0 (coverage-preserving; otherwise cut-out foliage thins
+     with distance). Sampling is trilinear with clamped addressing, pure float math.
+   - **Coordinates without new attributes**: textured meshes must be flat per triangle (cards).
+     Their (u, v) is then an affine function of world position on each triangle; setup computes
+     it once per source triangle (gradients in the triangle's plane) and turns it into screen planes
+     of u/w and v/w as linear combinations of the setup's position/w and 1/w planes, stored in the
+     side array (`CardSetup`, with the world directions of growing u and v: the tangent frame).
+     Clipping keeps positions on the triangle, so the pieces share the map. `TriSetup` keeps its six
+     attributes and untextured scenes are untouched.
+   - **Shading**: u, v from the planes, the mip level from their exact screen derivatives (that
+     of the footprint's short axis, up to 4:1 anisotropy, so cards seen edge-on stay sharp); the
+     texel's normal replaces the shading normal (the shadow lookup keeps the geometric one, so no
+     acne), its colour tints the albedo (`kTextured`, or `kFoliage`'s own colours). A normal that
+     filtering cancels (needles facing both ways) falls back to the face normal.
+   - **Cutout raster** (`raster_cutout_samples_in_tile`): a sample is covered only where the
+     pixel's texel passes the alpha test. Per 8×8 block, once for all samples: the mip level from the
+     derivatives at the block centre, coordinates exact at the four corner pixels and bilinear
+     between them (no divide per pixel; over 8 pixels the perspective error is far below a texel),
+     the nearest texel's alpha per pixel (vectorized index math, scalar gather), or a bilinear
+     blend of four where level 0 is magnified (texel edges would step). Each sample then
+     compares it against its own threshold spread around the cutoff (cheap alpha-to-coverage),
+     so silhouettes and partly covered texels antialias like triangle edges; an opaque texel
+     passes every sample, so a fully opaque cutout texture rasterizes bit-identically to the plain
+     kernel (tested with and without depth bounds). The bin walk dispatches per triangle only
+     when some instance has a cutout material. Shadow maps do not apply the test: cutout
+     instances should cast through a `shadow_mesh`.
+   - **Capture** (`Pipeline::capture`): the frame pipeline without shadows, AO, shafts, point
+     lights or fog; the shading pass runs `shade_point`'s capture instantiation, which stops after
+     the material and returns its albedo and shading normal, per sample, into float planes with the
+     pixel's coverage.
+   - **Baking** (`demo::bake_atlas`): one capture per view, camera 400 frame-heights away with a
+     narrow field (all but orthographic), 2× supersampled and 4x MSAA, downsampled by coverage into
+     a texture atlas; normals are stored in each picture's tangent frame (right, down, towards the
+     eye). Deterministic for any thread count like any frame.
+
 4. **Full-precision colour and bloom** (`Framebuffer::enable_hdr`, `Lighting::bloom`,
    `render/bloom.*`, `compose_rows`). Off by default; a frame with bloom turns the planes on.
    - **Colour planes**: three float planes (r, g, b), linear rows like the colour plane, holding
@@ -345,6 +409,12 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      by `intensity / levels`, is added to the linear colour, which is tonemapped into a float
      row (vectorized) and looked up in the sRGB table. Moving the tonemap out of the shading loop
      into this vectorized pass saves more than the pass costs on castle and sanctuary.
+
+   - **Colour grade** (`Lighting::grade`, `ColorGrade`): after the tonemap, saturation about the
+     luminance and a tint per pixel (a vectorized pass over the tonemapped rows), and contrast as
+     an S-curve on sRGB values built into the sRGB table (`graded_srgb_lut`, rebuilt only when the
+     contrast changes), free per pixel. A frame with a grade that is not neutral turns the
+     full-precision planes on, like bloom; a neutral grade takes the old path.
 
 ## Threading model
 
@@ -376,6 +446,12 @@ and the caller blocks until all workers have left the batch. It is deliberately 
   tiles of 64×64 stored contiguously, 8×8 blocks contiguous inside a tile, pixels row-major inside a
   block. Use `Framebuffer::tiled_index` / `depth_at` / `visibility_at` to address them; never assume
   `y * stride + x` for those planes.
+- Cached static shadows: (T + 2)² tiles per sun cascade, T = resolution / 64 (5.3 MiB per 1024²
+  cascade), plus the scratch of rendering the tiles that enter.
+- Textured setups: 48 bytes (`CardSetup`) beside each textured `TriSetup`, in per-chunk arrays
+  that exist only in frames with textured instances. Textures are built at construction: about
+  4/3 × 7 bytes per texel with normals (forest: a 1024×512 shoot atlas and five 512×512 tree
+  atlases, ~12 MiB).
 - Per-frame buffers (`AlignedArray`, cleared `std::vector`s) keep their capacity: no allocation in
   steady state.
 

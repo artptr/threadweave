@@ -15,8 +15,14 @@ struct Mesh {
     AlignedArray<float> px, py, pz;
     AlignedArray<float> nx, ny, nz;
     AlignedArray<u32> indices; // 3 per triangle
+    // Optional texture coordinates (textured materials only): empty, or one (u, v) per vertex.
+    // Texture space has u to the right and v down the image, both 0..1 across it.
+    AlignedArray<float> u, v;
 
     u32 vertex_count() const { return static_cast<u32>(px.size()); }
+    bool has_uv() const { return uv_enabled_; }
+    // Gives the mesh texture coordinates, (0, 0) for the vertices it has so far.
+    void enable_uv();
     u32 triangle_count() const { return static_cast<u32>(indices.size() / 3); }
     void resize_vertices(u32 n);
     void set_vertex(u32 i, Vec3 p, Vec3 n) { // i < vertex_count()
@@ -27,6 +33,13 @@ struct Mesh {
         ny[i] = n.y;
         nz[i] = n.z;
     }
+    void set_uv(u32 i, float tu, float tv) { // i < vertex_count(), has_uv()
+        u[i] = tu;
+        v[i] = tv;
+    }
+
+private:
+    bool uv_enabled_ = false;
 };
 
 // (p, q) torus knot: tube of `tube_radius` swept along a knot winding p times around the axis
@@ -52,7 +65,8 @@ Mesh make_box(Vec3 half_extent);
 Mesh make_bipyramid(u32 sides, float radius, float top, float bottom);
 
 // Appends `src` scaled per axis by `prescale`, then transformed by `xform` (rotation, translation,
-// uniform scale), to `dst`.
+// uniform scale), to `dst`. Texture coordinates are copied; if only one of the two meshes has
+// them, the other's vertices get (0, 0).
 void append_mesh(Mesh& dst, const Mesh& src, const Mat4& xform, Vec3 prescale = {1.0f, 1.0f, 1.0f});
 
 } // namespace tw

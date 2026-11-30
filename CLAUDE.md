@@ -51,12 +51,17 @@ There is no human in the loop to look at a window. After any rendering change:
 - `engine/core` types, asserts (`TW_CHECK` always-on, `TW_ASSERT` debug), timers, `AlignedArray`
 - `engine/jobs` `JobSystem::parallel_for` fork-join pool (not reentrant, call from one thread)
 - `engine/math` `Vec3/Vec4/Mat4`, reverse-Z infinite perspective
-- `engine/render` framebuffer, mesh (SoA), raster (clip/setup/tile raster), shading, pipeline, PPM I/O
+- `engine/render` framebuffer, mesh (SoA), raster (clip/setup/tile raster), shading, pipeline, PPM I/O,
+  texture (mip-mapped 8-bit planes for textured / alpha-tested cutout cards, ARCHITECTURE.md 3g),
+  shadow_cache (cached sun-cascade depth of static casters, ARCHITECTURE.md stage S)
 - `engine/demo` demo scenes behind `Scene` / `make_scene` (`sanctuary` = app default, `knot` = bench default,
   `jungle` = lost city in a rainforest, `castle` = moonlit castle with torches and guards,
-  `tree` = a procedurally grown oak in a meadow); `procedural.hpp` has the construction-time noise
+  `tree` = a procedurally grown oak in a meadow, `forest` = a dense fir wood on hills, with
+  baked cutout cards and impostors); `procedural.hpp` has the construction-time noise
   and RNG, `geometry.hpp` the mesh-building helpers, `tree_gen.hpp` the tree generator,
-  `grass.hpp` instanceable grass tiles in layers that a scene shrinks away with distance
+  `grass.hpp` instanceable grass tiles in layers that a scene shrinks away with distance,
+  `fir_gen.hpp` the fir generator, `impostor_bake.hpp` bakes geometry into texture atlases
+  through `Pipeline::capture`, `undergrowth.hpp` boulders, fallen logs and ferns
 - `app/` CLI + presenters (SDL3 window, headless PPM)
 - `tests/` tiny in-house harness (`TW_TEST`, `TW_EXPECT`), `bench/` `tw_bench`
 - `tools/check_portability.cmake` intrinsics/asm scanner

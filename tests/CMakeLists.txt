@@ -10,6 +10,7 @@ add_executable(tw_tests
     test_transparency.cpp
     test_light_shafts.cpp
     test_bloom.cpp
+    test_texture.cpp
 )
 target_link_libraries(tw_tests PRIVATE tw::engine tw::warnings)
 

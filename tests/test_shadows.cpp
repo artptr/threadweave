@@ -1,5 +1,6 @@
 #include "jobs/job_system.hpp"
 #include "render/framebuffer.hpp"
+#include "render/image_io.hpp"
 #include "render/mesh.hpp"
 #include "render/pipeline.hpp"
 #include "render/raster.hpp"
@@ -184,4 +185,92 @@ TW_TEST(shadow_proxy_casts_instead_of_mesh) {
     // Light (0,4,0) through the stand-in's centre (3,2,0) hits the ground at (6,0,0).
     project(s.cam, with_proxy, {6.0f, 0.0f, 0.0f}, x, y);
     TW_EXPECT(luma(with_proxy, x, y) * 10 < luma(plain, x, y) * 6);
+}
+
+namespace {
+
+// Boxes standing on a ground plane under a low sun, all static casters (cached shadows); the
+// frame's instances draw them but do not cast.
+struct CachedScene {
+    Mesh ground = make_ground_plane(60.0f, 24);
+    Mesh box = make_box({0.6f, 1.2f, 0.6f});
+    MaterialDesc materials[1] = {{ShadingModel::kMatte, {0.6f, 0.6f, 0.6f}, 0.0f, {}, 0.0f, {}}};
+    std::vector<MeshInstance> instances, statics;
+    Camera cam;
+    Lighting lighting;
+
+    CachedScene() {
+        instances.push_back({&ground, Mat4::identity(), 0, nullptr, false});
+        for (int i = -6; i <= 6; ++i)
+            for (int j = -6; j <= 6; ++j) {
+                const Mat4 m = translate({float(i) * 4.0f + 0.3f * float(j), 1.2f, float(j) * 4.0f});
+                instances.push_back({&box, m, 0, nullptr, false});
+                statics.push_back({&box, m, 0});
+            }
+        cam.position = {0.0f, 3.0f, 10.0f};
+        cam.target = {0.0f, 1.0f, 0.0f};
+        lighting.key_dir = {0.5f, 0.6f, 0.3f};
+        lighting.fog_density = 0.0f;
+        lighting.materials = materials;
+        lighting.shadow.cascades = 2;
+        lighting.shadow.resolution = 256; // small tiles' worth of world: walking crosses many
+        lighting.shadow.splits[0] = 8.0f;
+        lighting.shadow.splits[1] = 30.0f;
+        lighting.shadow.cache_static = true;
+    }
+    u64 render(Pipeline& p, Framebuffer& fb) {
+        p.render(instances, cam, lighting, fb, statics);
+        return hash_color(fb);
+    }
+};
+
+} // namespace
+
+TW_TEST(cached_shadow_falls_under_static_caster) {
+    CachedScene s;
+    JobSystem jobs(4);
+    Pipeline pipeline(jobs);
+    Framebuffer on(320, 180), off(320, 180);
+    s.render(pipeline, on);
+    TW_EXPECT(pipeline.stats().shadow_cache_tiles > 0);
+    s.lighting.shadow.cascades = 0;
+    s.render(pipeline, off);
+    // The box at the origin throws its shadow away from the sun (-x, -z) along the ground.
+    u32 x, y;
+    project(s.cam, on, {-1.6f, 0.0f, -1.0f}, x, y);
+    TW_EXPECT(luma(on, x, y) * 10 < luma(off, x, y) * 7);
+    // Ground on the sunny side stays lit.
+    project(s.cam, on, {1.9f, 0.0f, 1.9f}, x, y);
+    TW_EXPECT(std::abs(int(luma(on, x, y)) - int(luma(off, x, y))) <= 3);
+}
+
+TW_TEST(cached_shadows_do_not_depend_on_earlier_frames) {
+    // One pipeline walks the camera 12 m in small steps (its cache fills tile by tile, ahead of
+    // need); a fresh one renders only the last frame, without prefetching. Bit-identical.
+    CachedScene walk, fresh;
+    JobSystem jobs(4);
+    Pipeline a(jobs), b(jobs);
+    Framebuffer fa(320, 180), fb(320, 180);
+    u64 last = 0;
+    for (int step = 0; step <= 24; ++step) {
+        walk.cam.position = {-6.0f + 0.5f * float(step), 3.0f, 10.0f - 0.2f * float(step)};
+        walk.cam.target = walk.cam.position + Vec3{0.3f, -2.0f, -10.0f};
+        last = walk.render(a, fa);
+    }
+    fresh.cam = walk.cam;
+    fresh.lighting.shadow.cache_prefetch = 0;
+    TW_EXPECT(fresh.render(b, fb) == last);
+}
+
+TW_TEST(cached_shadows_are_deterministic_across_thread_counts) {
+    CachedScene s;
+    u64 h[3];
+    const unsigned threads[3] = {1, 5, 8};
+    for (int i = 0; i < 3; ++i) {
+        JobSystem jobs(threads[i]);
+        Pipeline p(jobs);
+        Framebuffer fb(320, 180, 4);
+        h[i] = s.render(p, fb);
+    }
+    TW_EXPECT(h[0] == h[1] && h[1] == h[2]);
 }

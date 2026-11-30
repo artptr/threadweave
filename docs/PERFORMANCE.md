@@ -984,3 +984,131 @@ of the chain vectorizes (`vecreport`: width 4): the prefilter walks whole pixel 
 last column apart, the upsample is a vertical lerp of the source row plus a fixed-weight expansion
 of pairs (`expand_pairs`), and compose tonemaps a 256-pixel chunk into float rows before the sRGB
 table lookup.
+
+### 2026-11-29 — textures, alpha-tested cards and baked impostors (`forest`)
+
+New: `Texture` (mip-mapped 8-bit planes with normals), textured and cutout materials, coordinates
+through a per-chunk side array (`CardSetup`), `Pipeline::capture` and `demo::bake_atlas` (see
+ARCHITECTURE.md 3g). The `forest` scene uses them: needles within 7 m of the eye, each
+side shoot a cutout card with a baked picture of one out to 60 m, each tree a camera-facing card
+with a baked picture of the whole tree beyond (8 directions × 2 heights).
+
+**Scenes without textures**, `tw_bench --scene <s> --threads 1,8 --frames 60` (+20 warmup),
+1280×720, 4x MSAA, `headless`, committed HEAD → this change, two interleaved runs each:
+
+| scene     | threads | frame ms                        | rast cpu                    | shade cpu                       |
+|-----------|--------:|--------------------------------:|----------------------------:|--------------------------------:|
+| knot      | 1       | 79.10, 79.19 → 79.47, 79.45     | 10.23, 10.24 → 8.99, 8.99   | 46.27, 46.33 → 47.81, 47.82     |
+| knot      | 8       | 11.15, 11.13 → 11.32, 11.34     | 10.61, 10.60 → 10.43, 10.46 | 48.45, 48.30 → 49.73, 49.72     |
+| sanctuary | 1       | 156.76, 156.99 → 156.00, 156.02 | 20.43, 20.44 → 19.21, 19.20 | 93.46, 93.59 → 93.86, 93.89     |
+| sanctuary | 8       | 23.10, 23.08 → 23.10, 23.05     | 21.84, 21.86 → 21.72, 21.69 | 97.55, 97.66 → 97.99, 97.90     |
+| castle    | 1       | 292.84, 292.88 → 293.71, 294.08 | 9.26, 9.26 → 9.26, 9.26     | 208.97, 208.93 → 209.91, 210.18 |
+| castle    | 8       | 40.89, 40.97 → 40.94, 40.94     | 10.76, 10.79 → 10.76, 10.76 | 217.46, 218.06 → 218.32, 218.48 |
+
+The texture check in `shade_point` costs 0.4–0.6% of shading on sanctuary and castle and 3% on
+knot (its shading is the cheapest per pixel); knot's raster CPU fell 12% for no reason visible in
+the change (code layout). A first version built a tinted `MaterialDesc` copy on every call: +2%
+shading everywhere. Knot's last-frame hash changed (2 of 921,600 pixels, by one level): the build
+uses `-ffp-contract=fast`, and the larger `shade_point` fuses some multiply-adds differently. Every
+other scene keeps its hash.
+
+**`forest`**, `tw_bench --scene forest --threads 1,8,10 --frames 60` (+10 warmup), all-geometry
+levels of detail (needles < 7 m, a flat card per shoot < 20 m, a flat card per side shoot < 42 m,
+coarse firs beyond) → baked cards and impostors:
+
+| threads | frame ms        | xform        | shadow        | setup         | raster+shade  | rast cpu        | shade cpu       |
+|--------:|----------------:|-------------:|--------------:|--------------:|--------------:|----------------:|----------------:|
+| 8       | 100.19 → 92.99  | 10.92 → 8.25 | 16.42 → 19.39 | 20.80 → 10.09 | 52.05 → 55.27 | 168.27 → 181.85 | 227.45 → 239.62 |
+| 10      | 97.11 → 87.96   | 10.49 → 7.91 | 16.12 → 18.43 | 19.32 → 9.19  | 51.17 → 52.43 | 199.87 → 210.89 | 269.63 → 279.07 |
+
+Geometry submitted at the walk's start: ~6.1M → ~3.0M triangles (the 360 far firs are 2 each).
+Transform and setup halve; the frame is now pixel bound (raster + shade, 4x MSAA over a screen
+full of foliage); 10.3 → 11.4 fps at 10 threads. The first cutout kernel tested every sample with its own perspective divide,
+floors and texel gather: raster cpu 349 ms at 10 threads (99.7 ms frames), 240 ms of it the alpha
+test; one texel lookup per pixel from block-corner coordinates, with per-sample thresholds, brought
+it to 211 ms. Without the alpha test at all (cards drawn solid, for comparison only) raster cpu is
+110 ms: what remains is mostly the texel gather and the overdraw of large, mostly transparent cards.
+
+Follow-up, same day: needles as narrow ribbons (two triangles, 5 mm wide at the twig, a third of
+that at the tip; the baked pictures 9 mm) instead of one wide-based triangle each, which read as
+saw teeth. Same benchmark, 10 threads: 87.96 → 94.56 ms (xform 7.91 → 9.59, setup 9.19 → 11.22,
+raster+shade 52.43 → 54.75); 8 threads 92.99 → 101.85. The needle level (firs within 7 m) has
+twice the triangles; the cards and impostors cost the same, only their pictures changed.
+
+Follow-up, same day: `forest` as a dense stand: trees 4.3 m apart instead of 7 (~5,500 instead of
+~1,800), higher, narrower crowns, far limit 130 m. Detail is now chosen by the distance to the
+tree's trunk axis less its crown's reach (the bounding sphere of a 20 m fir counted every tree
+within ~16 m as "within 7 m": 24 firs at the needle level, 17–20M triangles submitted); needles
+within 4 m (4 firs), and card-level firs beyond 20 m cast through the coarse stand-ins (the
+shadow pass had grown to 34 ms with ~2.3M stand-in triangles). Same benchmark, 10 threads:
+94.56 ms (sparse) → 113.33 ms (dense, first version) → 96.88 ms (xform 10.43, shadow 20.83,
+setup 9.31, raster+shade 56.32; rast cpu 228.09, shade cpu 297.36), 10.3 fps; 8 threads 99.27 ms.
+
+Follow-up, same day: `forest` on hilly ground with a narrow winding trail. Fine terrain (0.9 m
+cells, ~350k triangles in 100 tiles culled per tile like the trees) over the wood, the coarse one
+beyond; the trail is cut level across its width into the slopes; a new `kForestFloor` shading model
+draws litter, moss and the trail from a 1024² mask texture. Same benchmark, 10 threads: 96.88 →
+74.23 ms (xform 11.26, shadow 19.95, setup 5.34, raster+shade 37.69; rast cpu 130.48, shade cpu
+220.74), 13.5 fps; 8 threads 80.78 ms. Faster despite the terrain: the hills hide much of the wood
+behind them, and shading evaluations fell from 1.46 to 1.21 per pixel (less foliage on screen).
+
+Follow-up, same day: undergrowth in `forest` (`demo/undergrowth.*`): ferns (each 10–14 fronds of
+three cutout cards showing a baked frond picture), grass patches on the trail's banks (the `tree`
+scene's grass tiles, layers dropped with distance), mossy boulders (new `kBoulder` model) and
+fallen logs, each an instance culled by its own distance limit. Also: magnified cutout blocks
+test bilinearly filtered alpha (nearest texels stepped visibly on fronds brushing the eye), and
+mip levels allow 4:1 anisotropy. Same benchmark, 10 threads: 74.23 → 85.71 ms (xform 11.83,
+shadow 21.23, setup 6.82, raster+shade 45.83; rast cpu 162.71, shade cpu 267.21), 11.7 fps;
+8 threads 91.65 ms. Shading evaluations rose from 1.21 to 1.32 per pixel (grass blades and fern
+edges).
+
+Follow-up, same day: clusters of big granite blocks in `forest` (~260 clusters of 2–5, about half
+near the trail; rounded, stretched, finer meshes; lichen crusts, moss on the tops, a grainy relief
+bumping the shading normal). They are planned before the trees, which keep off them (with trunks
+4.3 m apart, blocks placed after the trees found almost no room). Same benchmark, 10 threads:
+85.71 → 81.67 ms (xform 9.90, shadow 19.47, setup 6.64, raster+shade 45.66), 12.2 fps; 8 threads
+85.31 ms: the blocks displace ~10% of the trees.
+
+### 2026-11-29 — cached shadows of static casters (`forest`)
+
+New: `ShadowSettings::cache_static` (`render/shadow_cache.*`, ARCHITECTURE.md stage S). `forest`
+passes every tree once (side-shoot stand-ins, coarse ones in the outer cascade), the terrain
+proxy, boulders and logs as static casters; its per-frame instances no longer cast, and a tree's
+shadow no longer changes with its distance to the camera (before: per-frame stand-ins chosen by
+distance, switching at 20 m). `tw_bench --scene forest --threads 1,8,10 --frames 60` (+10 warmup),
+1280×720, 4x MSAA, `headless`, before → after:
+
+| threads | frame ms        | xform        | shadow         | setup        | raster+shade  |
+|--------:|----------------:|-------------:|---------------:|-------------:|--------------:|
+| 1       | —      → 450.14 | —            | —     → 9.14   | —            | —             |
+| 8       | 85.31  → 64.01  | 10.16 → 7.32 | 20.47 → 1.88   | 6.85 → 6.87  | 47.82 → 47.94 |
+| 10      | 81.67  → 61.96  | 9.90 → 7.15  | 19.47 → 1.83   | 6.64 → 6.71  | 45.66 → 46.27 |
+
+12.2 → 16.1 fps at 10 threads. Over a 20 s walk (600 frames, 10 threads): cache tiles rendered in
+106 frames, at most 9.8 ms of a frame (p95 1.5 ms) with 6 tiles prefetched per frame (24 per frame
+gave up to 18 ms); the first frame fills ~770 tiles at once (~120 ms). The slowest frames of the
+walk (≤109 ms) render no tiles: they are the scene's own (fir needles near the eye). Scenes
+without `cache_static` keep their hashes; their shadow setup only gains a multiply by 1.
+
+### 2026-11-29 — misty, wet look for `forest`
+
+New: `Lighting::grade` (saturation, contrast, tint after the tonemap; ARCHITECTURE.md stage 4).
+`forest` turns overcast and misty: fog 0.034 (was 0.012) pooling in hollows, light shafts
+(density 0.015, 24 steps, 45 m, through the cached sun shadows), bloom 0.35, grade (saturation
+1.25, contrast 1.35, teal tint), glossier wet materials, far limit 110 m. Same benchmark, 10
+threads: 61.96 → 70.50 ms (shafts 7.53 wall / 71.99 cpu, post 1.46), 14.2 fps; 8 threads 64.01 →
+73.52 ms. The grade costs nothing measurable beyond the post pass; scenes without it keep their
+hashes.
+
+Follow-up: thicker fog (0.055, falloff 0.04), half the shafts (0.007), a fog-coloured sky with little
+cloud, far limit 90 m. Same benchmark, 10 threads: 70.50 → 70.56 ms; 8 threads 73.52 → 74.96 ms
+(noise: the shaft march costs the same at any density, and the far limit trims little at the
+walk's start).
+
+Follow-up: light shafts off in `forest` (the fog alone carries the mist). Same benchmark, 10
+threads: 70.56 → 63.23 ms (15.8 fps); 8 threads 74.96 → 64.67 ms.
+
+Follow-up: the misty look is reverted in `forest` (dense fog would also dim the sunlight, which
+the shading does not model, so sunlit patches under thick fog looked wrong). Lighting, materials
+and far limit are back to the cached-shadows version: its walk frame hashes again
+(c112e774a962a399 at t ≈ 50 s). `ColorGrade` and `Lighting::fog_sky` stay in the engine, unused.

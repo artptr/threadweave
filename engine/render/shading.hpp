@@ -3,6 +3,7 @@
 #include "core/types.hpp"
 #include "math/vec.hpp"
 #include "render/raster.hpp"
+#include "render/texture.hpp"
 
 #include <span>
 
@@ -81,6 +82,17 @@ enum class ShadingModel : u32 {
     // the tree they are drier). Shading normals are taken on the sky side; param[3] = sunlight
     // glowing through the blades when looking towards the sun. specular: waxy sheen.
     kGrass,
+    // Textured (MaterialDesc::texture): albedo = base * texture colour, the shading normal from
+    // the texture's normals (if it has them) in the surface's tangent frame; diffuse + specular.
+    kTextured,
+    // Forest floor (textured: the texture's colour channels are masks, not colours): r = a trail
+    // (bare, wet soil with stones), g = mossy banks beside it; elsewhere needle litter with patches
+    // of moss, more of it on steep ground. base tints everything; specular (wet soil gleams more).
+    kForestFloor,
+    // Boulder: weathered granite tinted by base, with pale lichen crusts and spots, moss (colour
+    // rim_color, amount rim) in patches on the flatter tops, and a grainy relief that bumps the
+    // shading normal near the eye; specular.
+    kBoulder,
 };
 
 // How a material's surfaces combine with what lies behind them. Transparent materials (not
@@ -109,6 +121,15 @@ struct MaterialDesc {
     // tessellated terrain), where most pixels are edge pixels. Off by default: elsewhere shading
     // every triangle keeps rim lights, snow lines and the checker's tile edges smooth.
     bool merge_edges = false;
+    // Index into Lighting::textures, -1: untextured. Meshes drawn with a textured material need
+    // texture coordinates (Mesh::has_uv) and must be flat per triangle (cards): the coordinates
+    // are an affine function of the position on each triangle.
+    i32 texture = -1;
+    // Alpha-tested: samples where the texture's alpha is below its cutoff (Texture::alpha_cutoff)
+    // are not covered at all (no depth, no shading), so a card shows the silhouette painted on it.
+    // Needs a texture; opaque only. Shadows: give such instances a shadow_mesh (the cutout test is
+    // not applied in shadow maps).
+    bool cutout = false;
 };
 
 constexpr bool is_transparent(const MaterialDesc& m) {
@@ -166,6 +187,20 @@ struct ShadowSettings {
     // Point-light cube maps ignore transparent casters either way.
     bool transmit = false;
 
+    // Cached shadows of static casters (the `static_casters` passed to Pipeline::render): their
+    // depth is rendered once per 64x64 tile of a texel grid fixed in light space and kept while
+    // the cascades move over it, and only the frame's own casters are rendered each frame. The
+    // cascades then move in whole tiles (with a tile of margin), their depth range spans the
+    // static casters (plus caster_reach) instead of following the view, and their shadows never
+    // change with the camera. A frame's output does not depend on earlier frames.
+    bool cache_static = false;
+    u64 static_version = 0; // change it when the static casters change (contents, not just count)
+    // Static casters' MeshInstance::shadow_mesh_far (if set) casts in cascades from this on.
+    u32 far_from = kMaxShadowCascades;
+    // Tiles of the ring around each cascade's window rendered ahead per frame, before the
+    // window reaches them (spreads the cost of walking; a jump renders what it needs at once).
+    u32 cache_prefetch = 6;
+
     // Point lights with PointLight::casts_shadows get a cube map: six 90-degree perspective
     // faces around the light, rendered like the cascades (back faces only, depth only).
     u32 point_resolution = 256;       // texels per cube face side, multiple of kTileSize; 0 = off
@@ -202,6 +237,19 @@ struct BloomSettings {
     float threshold = 1.0f; // linear colour (times exposure) where bloom starts; 1 is near white
     float knee = 0.5f;      // soft transition below the threshold, in the same units
     u32 levels = 6;         // blurred levels, each half the size of the one before (1..8)
+};
+
+// Colour grading after the tonemap (needs the full-precision colour planes: a frame with a
+// grade that is not neutral turns them on, like bloom). Saturation and tint are applied to the
+// tonemapped colour per pixel; contrast is an S-curve on display (sRGB) values around mid grey,
+// built into the sRGB table, so it costs nothing per pixel.
+struct ColorGrade {
+    float saturation = 1.0f;  // 0: grey, 1: unchanged, above: more vivid
+    float contrast = 1.0f;    // 1: unchanged; up to 2 (a full smoothstep), down to 0
+    Vec3 tint{1.0f, 1.0f, 1.0f}; // multiplies the tonemapped colour
+    bool neutral() const {
+        return saturation == 1.0f && contrast == 1.0f && tint.x == 1.0f && tint.y == 1.0f && tint.z == 1.0f;
+    }
 };
 
 // Cube map faces in the order +X, -X, +Y, -Y, +Z, -Z: right, up and forward axes, built like
@@ -253,6 +301,10 @@ struct Lighting {
     float fog_height_falloff = 0.0f;
     float fog_base_height = 0.0f;
     float fog_sun_scatter = 0.0f; // tints fog towards key_color when looking at the sun
+    // The fog veils the sky too, by the fog a ray crosses on its way out (all of it at and below
+    // the horizon; height fog thins upwards). Off: the sky shows unfogged behind fogged geometry,
+    // which in dense fog makes distant things lighter than the background behind them.
+    bool fog_sky = false;
     // > 0: procedural cumulus over this fraction of the sky, lit by the key light, drifting with
     // `time`, and seen in water reflections. 0 keeps the clear gradient sky.
     float cloud_cover = 0.0f;
@@ -285,10 +337,13 @@ struct Lighting {
     AoSettings ao;
     ShaftSettings shafts;
     BloomSettings bloom;
+    ColorGrade grade;
 
     // Material table indexed by MeshInstance::material. Empty -> default_materials().
     // The scene owns the storage; it must outlive the render call.
     std::span<const MaterialDesc> materials;
+    // Texture table indexed by MaterialDesc::texture. The scene owns the storage.
+    std::span<const Texture> textures;
 };
 
 // One rendered shadow cascade, as the shading pass reads it. Light space is the orthonormal basis
@@ -373,8 +428,33 @@ struct BloomView {
 
 // Post pass for frames with full-precision colour: for rows [y0, y1) of the frame, adds bloom
 // (if any) to the linear colour, tonemaps it and writes 8-bit sRGB into `color` (row `stride`).
+// `grade` (nullptr: neutral) with its contrast already in `lut` (graded_srgb_lut; nullptr: the
+// plain sRGB table).
 void compose_rows(const float* const hdr[3], const BloomView& bloom, u32* color, u32 stride, u32 width,
-                  u32 y0, u32 y1);
+                  u32 y0, u32 y1, const ColorGrade* grade = nullptr, const u8* lut = nullptr);
+
+// The sRGB table (kGradedLutSize entries over linear [0, 1]) with ColorGrade::contrast applied.
+inline constexpr u32 kGradedLutSize = 4096;
+void graded_srgb_lut(float contrast, u8* out);
+
+// Texture coordinates of a setup whose material is textured, kept beside the TriSetup (same
+// chunk, same local index) so untextured triangles carry nothing extra. u/w and v/w are planes over
+// the screen like TriSetup::attr (u = plane(u_w) / plane(inv_w)); tu, tv are the unit world
+// directions in which u and v grow on the triangle (its tangent frame).
+struct CardSetup {
+    float u_w[3], v_w[3];
+    Vec3 tu, tv;
+};
+
+// Capture mode (Pipeline::capture): instead of a lit colour, every pixel gets the surface's
+// albedo and world-space shading normal (averaged over the samples that see a surface) and its
+// coverage (the fraction of samples that do). Linear float planes, row `stride`.
+struct CapturePlanes {
+    float* albedo[3] = {};
+    float* normal[3] = {};
+    float* coverage = nullptr;
+    u32 stride = 0;
+};
 
 // Per-frame constants the deferred shading pass needs to reconstruct view rays and positions.
 struct ShadeFrame {
@@ -388,6 +468,9 @@ struct ShadeFrame {
     u32 width = 0, height = 0;
     AoView ao;
     ShaftView shafts;
+    // chunk_cards[chunk][local]: the CardSetup of a textured triangle (others: unspecified).
+    const CardSetup* const* chunk_cards = nullptr;
+    const CapturePlanes* capture = nullptr; // capture mode (see CapturePlanes); nullptr: shade
 };
 
 // Two-level triangle id stored in the visibility buffer: (setup chunk, index within chunk).
@@ -397,6 +480,11 @@ inline constexpr u32 make_tri_id(u32 chunk, u32 local) { return (chunk << kTriId
 // The setup a triangle id refers to; chunk_setups[chunk] points at that chunk's TriSetup array.
 inline const TriSetup& tri_setup(const TriSetup* const* chunk_setups, u32 id) {
     return chunk_setups[id >> kTriIdLocalBits][id & ((1u << kTriIdLocalBits) - 1)];
+}
+
+// The CardSetup of a textured triangle id (see ShadeFrame::chunk_cards).
+inline const CardSetup& card_setup_of(const CardSetup* const* chunk_cards, u32 id) {
+    return chunk_cards[id >> kTriIdLocalBits][id & ((1u << kTriIdLocalBits) - 1)];
 }
 
 // Resolves the visibility buffer of one tile into final sRGB colour.

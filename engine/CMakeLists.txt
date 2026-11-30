@@ -5,6 +5,8 @@ add_library(threadweave STATIC
     render/mesh.cpp
     render/raster.cpp
     render/shading.cpp
+    render/shadow_cache.cpp
+    render/texture.cpp
     render/ssao.cpp
     render/shafts.cpp
     render/bloom.cpp
@@ -18,6 +20,10 @@ add_library(threadweave STATIC
     demo/scene.cpp
     demo/tree_gen.cpp
     demo/tree_scene.cpp
+    demo/fir_gen.cpp
+    demo/forest_scene.cpp
+    demo/impostor_bake.cpp
+    demo/undergrowth.cpp
 )
 add_library(tw::engine ALIAS threadweave)
 

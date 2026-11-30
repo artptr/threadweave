@@ -128,7 +128,7 @@ int main(int argc, char** argv) {
         if (!opt.shadows) lighting.shadow.cascades = lighting.shadow.point_resolution = 0;
         if (!opt.ao) lighting.ao.radius = 0.0f;
         if (!opt.bloom) lighting.bloom.intensity = 0.0f;
-        pipeline.render(scene.instances(), scene.camera(), lighting, fb);
+        pipeline.render(scene.instances(), scene.camera(), lighting, fb, scene.static_casters());
         const tw::FrameStats& s = pipeline.stats();
         sum_ms += s.total_ms;
         sum_xform += s.transform_ms;

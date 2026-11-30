@@ -827,6 +827,66 @@ TW_NOINLINE Shaded shade_meadow(const MaterialDesc& m, const Surface& s) {
     return {albedo * s.light + s.key * (m.specular * s.spec), albedo, n, m.specular};
 }
 
+// Forest floor (ShadingModel::kForestFloor): `mask` = the texture's (trail, bank, unused).
+TW_NOINLINE Shaded shade_forest_floor(const MaterialDesc& m, const Surface& s, Vec3 mask) {
+    const Vec3 pos = s.pos, n = s.n;
+    const float fade = 1.0f - smoothstep(18.0f, 70.0f, s.dist); // fine detail fades before it aliases
+    const float fine = value_noise3(pos * 2.3f), mid = value_noise3(pos * 0.45f + Vec3{5.1f, 0.0f, 2.3f});
+    const float big = value_noise3(pos * 0.07f);
+    const float trail = std::clamp(mask.x, 0.0f, 1.0f), bank = std::clamp(mask.y, 0.0f, 1.0f);
+    // Needle litter: rusty brown, darker in hollows, with fallen twigs as fine streaks.
+    Vec3 a = lerp(Vec3{0.075f, 0.05f, 0.03f}, Vec3{0.15f, 0.095f, 0.05f},
+                  0.35f + 0.4f * mid + 0.25f * (fine - 0.5f) * fade);
+    // Moss: patches everywhere, thick on the trail's banks and on steep ground.
+    const float steep = 1.0f - smoothstep(0.7f, 0.95f, n.y);
+    const float moss = std::clamp(0.85f * smoothstep(0.55f, 0.8f, 0.7f * big + 0.3f * mid) + 0.9f * bank * (0.6f + 0.4f * mid) +
+                                      0.5f * steep,
+                                  0.0f, 1.0f);
+    const Vec3 moss_c = lerp(Vec3{0.035f, 0.075f, 0.015f}, Vec3{0.08f, 0.14f, 0.025f}, 0.5f + 0.5f * (fine - 0.5f) * fade + 0.3f * (mid - 0.5f));
+    a = lerp(a, moss_c, moss);
+    // The trail: dark, damp soil with stones showing through.
+    // Small stones, matte; roots and pebbles fade into the soil with distance.
+    const float stone = smoothstep(0.72f, 0.8f, value_noise3(pos * 6.0f + Vec3{1.7f, 0.0f, 8.2f})) * (0.3f + 0.7f * fade);
+    const Vec3 soil = lerp(Vec3{0.075f, 0.055f, 0.038f}, Vec3{0.11f, 0.08f, 0.052f}, 0.3f + 0.7f * fine * fade);
+    const Vec3 ground = lerp(soil, Vec3{0.12f, 0.105f, 0.085f} * (0.8f + 0.4f * mid), stone);
+    a = lerp(a, ground, trail);
+    const Vec3 albedo = a * m.base;
+    const float spec_k = m.specular * (1.0f + 3.0f * trail * (1.0f - stone)); // damp soil gleams
+    return {albedo * s.light + s.key * (spec_k * s.spec), albedo, n, spec_k};
+}
+
+// Boulder (ShadingModel::kBoulder).
+TW_NOINLINE Shaded shade_boulder(const MaterialDesc& m, const Surface& s) {
+    const Vec3 pos = s.pos, n = s.n;
+    const float fade = 1.0f - smoothstep(15.0f, 60.0f, s.dist);
+    const float fine = value_noise3(pos * 3.1f), mid = value_noise3(pos * 0.9f + Vec3{2.0f, 7.0f, 1.0f});
+    Vec3 a = m.base * (0.75f + 0.35f * mid + 0.2f * (fine - 0.5f) * fade);
+    // Lichen: broad pale crusts, ragged at the edge, and small spots within and around them.
+    const float crust = value_noise3(pos * 0.85f + Vec3{3.0f, 5.0f, 7.0f}) + 0.25f * (fine - 0.5f);
+    const float spots = smoothstep(0.7f, 0.78f, value_noise3(pos * 5.3f + Vec3{9.0f, 1.0f, 4.0f})) * fade;
+    const float lichen = std::max(smoothstep(0.45f, 0.7f, crust), spots);
+    a = lerp(a, Vec3{0.34f, 0.35f, 0.29f} * (0.75f + 0.5f * fine * fade + 0.25f * (1.0f - fade)), 0.6f * lichen);
+    // Moss: patches on the flatter tops, ragged, thinning down the flanks.
+    const float patch = value_noise3(pos * 0.55f + Vec3{1.0f, 9.0f, 3.0f});
+    const float moss = smoothstep(0.45f, 0.75f, n.y + 0.55f * (patch - 0.5f) + 0.2f * (fine - 0.5f)) * m.rim;
+    a = lerp(a, m.rim_color * (0.75f + 0.5f * fine), moss);
+    const float spec_k = m.specular * (1.0f - moss);
+    // Rough, grainy granite: the shading normal tilted by the gradient of a little relief (central
+    // differences), fading with distance before it would alias; moss smooths it.
+    Vec3 nb = n;
+    const float relief = 0.35f * fade * (1.0f - 0.6f * moss);
+    if (relief > 0.0f) {
+        auto h = [&](Vec3 p) { return 0.65f * value_noise3(p * 2.2f) + 0.35f * value_noise3(p * 7.0f); };
+        const float e = 0.04f;
+        const Vec3 g{h(pos + Vec3{e, 0, 0}) - h(pos - Vec3{e, 0, 0}), h(pos + Vec3{0, e, 0}) - h(pos - Vec3{0, e, 0}),
+                     h(pos + Vec3{0, 0, e}) - h(pos - Vec3{0, 0, e})};
+        const Vec3 gt = (g - n * dot(g, n)) * (1.0f / (2.0f * e));
+        nb = normalize(n - gt * relief);
+    }
+    const Vec3 lit = s.ambient + s.key * max0(dot(nb, s.key_dir)) + s.fill;
+    return {a * lit + s.key * (spec_k * s.spec), a, nb, spec_k};
+}
+
 // Grass blades (ShadingModel::kGrass), two-sided, so n faces the eye: shade with the sky-side
 // normal instead, so a blade seen from behind is not lit like the underside of the ground.
 TW_NOINLINE Shaded shade_grass(const MaterialDesc& m, const PointConsts& pc, const Surface& s) {
@@ -1078,15 +1138,60 @@ TW_NOINLINE Vec3 point_scatter(const ShadeFrame& f, const PointConsts& pc, Vec3 
     return sum * L.point_scatter;
 }
 
+// A textured material's texel at a point of triangle `t` (offset fx, fy from its origin, view
+// depth factor w = 1 / plane(inv_w)): texture coordinates from the CardSetup's planes, the mip
+// level from their exact screen derivatives, and the shading normal from the texture's tangent
+// frame normal (x along u, y along v, z along `n`, the face normal turned to the eye).
+struct TexturedPoint {
+    TexelSample texel;
+    Vec3 n;
+};
+TW_NOINLINE TexturedPoint textured_point(const ShadeFrame& f, const TriSetup& t, u32 id, const MaterialDesc& m,
+                                         float fx, float fy, float w, Vec3 n) {
+    const CardSetup& cs = card_setup_of(f.chunk_cards, id);
+    const float u = (cs.u_w[0] + cs.u_w[1] * fx + cs.u_w[2] * fy) * w;
+    const float v = (cs.v_w[0] + cs.v_w[1] * fx + cs.v_w[2] * fy) * w;
+    // d(U/Q)/dx = (U_x - (U/Q) Q_x) / Q, with Q = 1/w.
+    const float dudx = (cs.u_w[1] - u * t.inv_w[1]) * w, dudy = (cs.u_w[2] - u * t.inv_w[2]) * w;
+    const float dvdx = (cs.v_w[1] - v * t.inv_w[1]) * w, dvdy = (cs.v_w[2] - v * t.inv_w[2]) * w;
+    const Texture& tex = f.lighting.textures[usize(m.texture)];
+    TexturedPoint r;
+    r.texel = tex.sample(u, v, tex.lod(dudx, dvdx, dudy, dvdy));
+    r.n = n;
+    if (tex.has_normals()) {
+        // Degenerate on a triangle without a tangent frame (zero-area in texture space): keep n.
+        const Vec3 tn = cs.tu * r.texel.normal.x + cs.tv * r.texel.normal.y + n * r.texel.normal.z;
+        const float l2 = dot(tn, tn);
+        if (l2 > 1e-6f) r.n = tn * (1.0f / std::sqrt(l2));
+    }
+    return r;
+}
+
 // kFragment: a transparent fragment (Blend != kOpaque). It gets no SSAO (that belongs to the
 // opaque surface behind it), and instead of a colour it returns what it adds to the pixel, with
 // its per-channel transmittance in `transmit`, such that pixel = result + transmit * behind, where
 // `behind` is the colour already composited behind it as seen from the camera (fog and halos
 // included). See the derivation at the end of the function.
-template <bool kFragment>
+// Colour of the fog seen along -v (v: from the fogged point towards the eye): the horizon's,
+// tinted towards the key light when looking towards it.
+TW_FORCEINLINE Vec3 fog_colour(const Lighting& L, Vec3 v, Vec3 key_dir) {
+    Vec3 fog_color = L.sky_horizon;
+    if (L.fog_sun_scatter > 0.0f) {
+        float s = max0(-dot(v, key_dir));
+        s *= s;
+        s *= s;
+        s *= s;
+        fog_color += L.key_color * (L.fog_sun_scatter * s);
+    }
+    return fog_color;
+}
+
+// kCapture: stop after the material and return nothing; `captured` gets its albedo and shading
+// normal (capture mode, see CapturePlanes).
+template <bool kFragment, bool kCapture = false>
 TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chunk_setups,
                                 const PointConsts& pc, u32 id, float sx, float sy, i32 px, i32 py,
-                                Vec3* transmit = nullptr) {
+                                Vec3* transmit = nullptr, Shaded* captured = nullptr) {
     const Lighting& L = f.lighting;
     const Vec3 key_dir = pc.key_dir, fill_dir = pc.fill_dir;
     if (id == kNoTriangle) {
@@ -1094,7 +1199,15 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
         const float ndc_y = 1.0f - sy * pc.inv_h;
         const Vec3 dir = normalize(f.cam_forward + f.cam_right * (ndc_x * f.tan_half_fovy * f.aspect) +
                                    f.cam_up * (ndc_y * f.tan_half_fovy));
-        const Vec3 sky = sky_color(f, dir, key_dir);
+        Vec3 sky = sky_color(f, dir, key_dir);
+        if (L.fog_sky && L.fog_density > 0.0f) {
+            // Optical depth to infinity: unbounded at and below the horizon; with height fog,
+            // density d exp(-k (y - base)) integrates along an upward ray to d_cam / (k dir.y).
+            float depth = 80.0f;
+            if (L.fog_height_falloff > 0.0f && dir.y > 0.0f)
+                depth = std::min(depth, L.fog_density * pc.fog_at_camera / (L.fog_height_falloff * dir.y));
+            sky = lerp(fog_colour(L, -dir, key_dir), sky, std::exp(-depth));
+        }
         if (pc.scatter_mask) return sky + point_scatter(f, pc, dir, 1e4f);
         return sky;
     }
@@ -1136,6 +1249,15 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
         }
     }
     key = key * sun;
+
+    // Textured materials: the shading normal from the texture (the shadow lookup above keeps the
+    // geometric one), and its colour, which tints the material's albedo.
+    Vec3 tex_color{1.0f, 1.0f, 1.0f};
+    if (m.texture >= 0) {
+        const TexturedPoint tp = textured_point(f, t, id, m, fx, fy, w, n);
+        n = tp.n;
+        tex_color = tp.texel.color;
+    }
 
     const float n_dot_l = max0(dot(n, key_dir));
     const float n_dot_f = max0(dot(n, fill_dir));
@@ -1244,7 +1366,14 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     }
     case ShadingModel::kFoliage: {
         if (m.param[0] > 0.0f || m.param[1] > 0.0f || m.param[2] > 0.0f || m.param[3] > 0.0f) {
-            const Shaded r = shade_leaves(m, pc, surf);
+            Shaded r;
+            if (m.texture >= 0) { // the texture tints the leaves' own colours
+                MaterialDesc tinted = m;
+                tinted.base = m.base * tex_color;
+                r = shade_leaves(tinted, pc, surf);
+            } else {
+                r = shade_leaves(m, pc, surf);
+            }
             c = r.c;
             albedo = r.albedo;
             if (m.param[3] > 0.0f) {
@@ -1255,7 +1384,7 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
             break;
         }
         const float var = std::sin(pos.x * 1.7f + pos.z * 1.3f) * std::sin(pos.z * 0.9f - pos.x * 0.4f);
-        albedo = m.base * (0.8f + 0.4f * var);
+        albedo = m.base * tex_color * (0.8f + 0.4f * var);
         const float wrap = max0((dot(n, key_dir) + 0.4f) * (1.0f / 1.4f));
         c = albedo * (ambient + key * wrap + fill) + key * (m.specular * spec);
         break;
@@ -1276,6 +1405,25 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
         albedo = r.albedo;
         pl_normal = r.normal;
         spec_k = r.spec_k;
+        break;
+    }
+    case ShadingModel::kBoulder: {
+        const Shaded r = shade_boulder(m, surf);
+        c = r.c;
+        albedo = r.albedo;
+        spec_k = r.spec_k;
+        break;
+    }
+    case ShadingModel::kForestFloor: {
+        const Shaded r = shade_forest_floor(m, surf, tex_color);
+        c = r.c;
+        albedo = r.albedo;
+        spec_k = r.spec_k;
+        break;
+    }
+    case ShadingModel::kTextured: {
+        albedo = m.base * tex_color;
+        c = albedo * light + key * (m.specular * spec);
         break;
     }
     case ShadingModel::kGrass: {
@@ -1326,6 +1474,11 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     }
     }
 
+    if constexpr (kCapture) {
+        captured->albedo = albedo;
+        captured->normal = pl_normal;
+        return c;
+    }
     if (pc.lit_mask && point_lit) c += point_lights(L, f.shadow, pc.lit_mask, pos, pl_normal, v, albedo, spec_k);
 
     float fog;
@@ -1338,14 +1491,7 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     } else {
         fog = std::exp(-dist * L.fog_density);
     }
-    Vec3 fog_color = L.sky_horizon;
-    if (L.fog_sun_scatter > 0.0f) {
-        float s = max0(-dot(v, key_dir));
-        s *= s;
-        s *= s;
-        s *= s;
-        fog_color += L.key_color * (L.fog_sun_scatter * s);
-    }
+    const Vec3 fog_color = fog_colour(L, v, key_dir);
     if constexpr (kFragment) {
         // The surface emits E (its colour times opacity, or glass's reflection and glow) and
         // transmits T of what lies behind it. Seen from the camera through fog transmittance
@@ -1712,10 +1858,50 @@ u32 shade_tile_impl(const ShadeFrame& f, const TriSetup* const* chunk_setups,
 
 } // namespace
 
+// Capture mode: per pixel, every sample that sees a surface is evaluated at its own position.
+TW_NOINLINE u32 capture_tile(const ShadeFrame& f, const TriSetup* const* chunk_setups,
+                             const u32* const* tile_visibility, u32 samples, i32 tile_x0, i32 tile_y0) {
+    const PointConsts pc = point_consts(f); // no point lights in capture mode
+    const CapturePlanes& cp = *f.capture;
+    const i32(*offs)[2] = sample_offsets(samples);
+    const i32 x_end = std::min(tile_x0 + i32(kTileSize), i32(f.width));
+    const i32 y_end = std::min(tile_y0 + i32(kTileSize), i32(f.height));
+    u32 shaded = 0;
+    for (i32 py = tile_y0; py < y_end; ++py)
+        for (i32 px = tile_x0; px < x_end; ++px) {
+            const usize li = tile_local_index(u32(px - tile_x0), u32(py - tile_y0));
+            Vec3 albedo{}, normal{};
+            u32 covered = 0;
+            for (u32 s = 0; s < samples; ++s) {
+                const u32 id = tile_visibility[s][li];
+                if (id == kNoTriangle) continue;
+                Shaded sh{};
+                shade_point<false, true>(f, chunk_setups, pc, id, float(px) + 0.5f + float(offs[s][0]) / 16.0f,
+                                         float(py) + 0.5f + float(offs[s][1]) / 16.0f, px, py, nullptr, &sh);
+                albedo += sh.albedo;
+                normal += sh.normal;
+                ++covered;
+                ++shaded;
+            }
+            const usize o = usize(py) * cp.stride + usize(px);
+            const float inv = covered ? 1.0f / float(covered) : 0.0f;
+            const Vec3 a = albedo * inv, n = normalize(normal);
+            cp.albedo[0][o] = a.x;
+            cp.albedo[1][o] = a.y;
+            cp.albedo[2][o] = a.z;
+            cp.normal[0][o] = n.x;
+            cp.normal[1][o] = n.y;
+            cp.normal[2][o] = n.z;
+            cp.coverage[o] = float(covered) / float(samples);
+        }
+    return shaded;
+}
+
 u32 shade_tile(const ShadeFrame& f, const TriSetup* const* chunk_setups, const u32* const* tile_visibility,
                const float* const* tile_depth, u32 samples, const FragmentTile* fragments, u32* color,
                float* const* hdr, u32 stride, i32 tile_x0, i32 tile_y0) {
     TW_ASSERT(samples == 1 || samples == kMaxSamples);
+    if (f.capture) return capture_tile(f, chunk_setups, tile_visibility, samples, tile_x0, tile_y0);
     const bool shafts = f.shafts.rgb[0] != nullptr;
     auto run = [&]<u32 kSamples, bool kShafts, bool kHdr>() {
         return shade_tile_impl<kSamples, kShafts, kHdr>(f, chunk_setups, tile_visibility, tile_depth,
@@ -1728,9 +1914,19 @@ u32 shade_tile(const ShadeFrame& f, const TriSetup* const* chunk_setups, const u
     return shafts ? with_hdr.operator()<kMaxSamples, true>() : with_hdr.operator()<kMaxSamples, false>();
 }
 
+void graded_srgb_lut(float contrast, u8* out) {
+    static_assert(kGradedLutSize == u32(kSrgbLutSize));
+    for (int i = 0; i < kSrgbLutSize; ++i) {
+        const double c = double(i) / double(kSrgbLutSize - 1);
+        double s = c <= 0.0031308 ? c * 12.92 : 1.055 * std::pow(c, 1.0 / 2.4) - 0.055;
+        s += double(contrast - 1.0f) * (s * s * (3.0 - 2.0 * s) - s); // towards a smoothstep
+        out[i] = static_cast<u8>(std::clamp(s * 255.0 + 0.5, 0.0, 255.0));
+    }
+}
+
 void compose_rows(const float* const hdr[3], const BloomView& bloom, u32* color, u32 stride, u32 width,
-                  u32 y0, u32 y1) {
-    const u8* lut = srgb_lut().data();
+                  u32 y0, u32 y1, const ColorGrade* grade, const u8* graded_lut) {
+    const u8* lut = graded_lut ? graded_lut : srgb_lut().data();
     // Pixels in chunks: bloom expanded to full resolution, then tonemapped (both vectorize), then
     // the sRGB table lookup.
     constexpr u32 kChunk = 256;
@@ -1762,6 +1958,18 @@ void compose_rows(const float* const hdr[3], const BloomView& bloom, u32* color,
                     for (u32 i = 0; i < n; ++i) tc[i] = tonemap(h[i] + scale * a[i]);
                 } else {
                     for (u32 i = 0; i < n; ++i) tc[i] = tonemap(h[i]);
+                }
+            }
+            if (grade) { // saturation about the luminance, then the tint (vectorizes)
+                const float sat = grade->saturation, tr = grade->tint.x, tg = grade->tint.y, tb = grade->tint.z;
+                float* TW_RESTRICT r = t[0];
+                float* TW_RESTRICT g = t[1];
+                float* TW_RESTRICT b = t[2];
+                for (u32 i = 0; i < n; ++i) {
+                    const float l = 0.2126f * r[i] + 0.7152f * g[i] + 0.0722f * b[i];
+                    r[i] = clamp01((l + (r[i] - l) * sat) * tr);
+                    g[i] = clamp01((l + (g[i] - l) * sat) * tg);
+                    b[i] = clamp01((l + (b[i] - l) * sat) * tb);
                 }
             }
             u32* TW_RESTRICT out = color + row + xa;

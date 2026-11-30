@@ -2,6 +2,7 @@
 
 #include "core/assert.hpp"
 #include "render/framebuffer.hpp"
+#include "render/texture.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -267,6 +268,134 @@ TW_FORCEINLINE void raster_block(float z_block, float dzdx, float dzdy, u32 id, 
     }
 }
 
+// One mip level of a cutout texture as the block kernel reads it.
+struct CutoutLevel {
+    const u8* alpha;
+    float w, h;   // texels, as floats
+    i32 w_i;      // row length
+    u32 cutoff;   // pass where alpha >= cutoff (0..255)
+    bool magnified; // level 0 with texels larger than pixels: filter (bilinear), or edges step
+};
+
+// Alpha under each pixel centre of rows y_first..y_last of an 8x8 block (the nearest texel's,
+// or filtered bilinearly where the level is magnified)
+// (block-local order), from one mip level. Texture coordinates are exact (perspective-correct)
+// at the block's four corner pixels and interpolated bilinearly between them: over 8 pixels the
+// perspective error is far below a texel, and the pixels need no divide. fx0, fy0: the block's
+// first pixel centre relative to the setup's origin. Index computation vectorizes; the gather is
+// plain indexed loads.
+TW_FORCEINLINE void block_alpha(const CutoutTest& c, float fx0, float fy0, const CutoutLevel& lv, i32 y_first,
+                                i32 y_last, u8* TW_RESTRICT out) {
+    float cu[4], cv[4];
+    for (int k = 0; k < 4; ++k) {
+        const float fx = fx0 + float(kBlockSize - 1) * float(k & 1), fy = fy0 + float(kBlockSize - 1) * float(k >> 1);
+        const float w = 1.0f / (c.inv_w[0] + c.inv_w[1] * fx + c.inv_w[2] * fy);
+        cu[k] = (c.u_w[0] + c.u_w[1] * fx + c.u_w[2] * fy) * w;
+        cv[k] = (c.v_w[0] + c.v_w[1] * fx + c.v_w[2] * fy) * w;
+    }
+    constexpr float kInv = 1.0f / float(kBlockSize - 1);
+    // u = u00 + ux * x + uy * y + uxy * x * y with x, y in pixels.
+    const float ux = (cu[1] - cu[0]) * kInv, uy = (cu[2] - cu[0]) * kInv;
+    const float uxy = (cu[3] - cu[2] - cu[1] + cu[0]) * kInv * kInv;
+    const float vx = (cv[1] - cv[0]) * kInv, vy = (cv[2] - cv[0]) * kInv;
+    const float vxy = (cv[3] - cv[2] - cv[1] + cv[0]) * kInv * kInv;
+    const float u00 = cu[0], v00 = cv[0];
+    const float tw = lv.w, th = lv.h, tw1 = lv.w - 1.0f, th1 = lv.h - 1.0f;
+    const i32 row = lv.w_i;
+    alignas(64) i32 texel[kBlockPixels];
+    const u32 i_begin = u32(y_first) * kBlockSize, i_end = u32(y_last + 1) * kBlockSize;
+    if (lv.magnified) {
+        // Bilinear: the four texels around each sample point, weighted (indices and weights
+        // vectorize; the gathers are plain loads).
+        alignas(64) i32 x1[kBlockPixels], y1[kBlockPixels];
+        alignas(64) float fxs[kBlockPixels], fys[kBlockPixels];
+        for (u32 i = i_begin; i < i_end; ++i) {
+            const float x = float(i % kBlockSize), y = float(i / kBlockSize);
+            const float u = (u00 + ux * x + uy * y + uxy * x * y) * tw - 0.5f;
+            const float v = (v00 + vx * x + vy * y + vxy * x * y) * th - 0.5f;
+            const float cx = std::min(std::max(u, 0.0f), tw1), cy = std::min(std::max(v, 0.0f), th1);
+            const float x0 = std::floor(cx), y0 = std::floor(cy);
+            fxs[i] = cx - x0;
+            fys[i] = cy - y0;
+            texel[i] = i32(y0) * row + i32(x0);
+            x1[i] = x0 < tw1 ? 1 : 0;
+            y1[i] = y0 < th1 ? row : 0;
+        }
+        for (u32 i = i_begin; i < i_end; ++i) {
+            const u8* a = lv.alpha + texel[i];
+            const float a00 = a[0], a10 = a[x1[i]], a01 = a[y1[i]], a11 = a[y1[i] + x1[i]];
+            const float top = a00 + (a10 - a00) * fxs[i], bottom = a01 + (a11 - a01) * fxs[i];
+            out[i] = u8(top + (bottom - top) * fys[i] + 0.5f);
+        }
+        return;
+    }
+    for (u32 i = i_begin; i < i_end; ++i) {
+        const float x = float(i % kBlockSize), y = float(i / kBlockSize);
+        const float u = u00 + ux * x + uy * y + uxy * x * y;
+        const float v = v00 + vx * x + vy * y + vxy * x * y;
+        const float tx = std::min(std::max(std::floor(u * tw), 0.0f), tw1);
+        const float ty = std::min(std::max(std::floor(v * th), 0.0f), th1);
+        texel[i] = i32(ty) * row + i32(tx);
+    }
+    for (u32 i = i_begin; i < i_end; ++i) out[i] = lv.alpha[texel[i]];
+}
+
+// raster_block with the alpha test: a sample also needs its pixel's alpha (block_alpha) at or
+// above `threshold`. One fixed-trip loop like raster_block's, which vectorizes.
+template <bool kEdgeTest>
+TW_FORCEINLINE void raster_block_cutout(float z_block, float dzdx, float dzdy, u32 id, const BlockEdges& be,
+                                        i32 y_first, i32 y_last, float* TW_RESTRICT d, u32* TW_RESTRICT vis,
+                                        const u8* TW_RESTRICT alpha, u32 threshold) {
+    const i32 a0 = be.a[0], a1 = be.a[1], a2 = be.a[2];
+    const i32 b0 = be.b[0], b1 = be.b[1], b2 = be.b[2];
+    const i32 c0 = be.e[0], c1 = be.e[1], c2 = be.e[2];
+    const u32 i_end = u32(y_last + 1) * kBlockSize;
+    for (u32 i = u32(y_first) * kBlockSize; i < i_end; ++i) {
+        const i32 x = i32(i % kBlockSize);
+        const i32 y = i32(i / kBlockSize);
+        const float z = z_block + dzdx * float(x) + dzdy * float(y);
+        const float old_z = d[i];
+        bool pass = (z > old_z) & (u32(alpha[i]) >= threshold);
+        if constexpr (kEdgeTest) {
+            const i32 inside = (c0 + a0 * x + b0 * y) | (c1 + a1 * x + b1 * y) | (c2 + a2 * x + b2 * y);
+            pass = pass & (inside >= 0);
+        }
+        d[i] = pass ? z : old_z;
+        const u32 old_id = vis[i];
+        vis[i] = pass ? id : old_id;
+    }
+}
+
+// Per-sample alpha thresholds (cheap alpha-to-coverage): spread around the cutoff, so a pixel
+// whose texel is partly covered (silhouettes, coarser mip levels) covers some of its samples
+// and its edge is antialiased like a triangle's. A fully opaque texel passes every sample.
+template <u32 kSamples>
+TW_FORCEINLINE void cutout_thresholds(u32 cutoff, u32 (&thr)[kSamples]) {
+    if constexpr (kSamples == 1) {
+        thr[0] = cutoff;
+    } else {
+        constexpr i32 kSpread[4] = {-45, -15, 15, 45}; // of 255
+        for (u32 s = 0; s < kSamples; ++s) thr[s] = u32(std::clamp(i32(cutoff) + kSpread[s % 4], 1, 255));
+    }
+}
+
+// The mip level the cutout test uses around screen point (fx, fy) (relative to the setup's
+// origin): nearest to the level the coordinates' derivatives there call for.
+CutoutLevel cutout_level(const CutoutTest& c, float fx, float fy) {
+    const Texture& tex = *c.texture;
+    const float q = c.inv_w[0] + c.inv_w[1] * fx + c.inv_w[2] * fy;
+    const float w = 1.0f / q;
+    const float u = (c.u_w[0] + c.u_w[1] * fx + c.u_w[2] * fy) * w;
+    const float v = (c.v_w[0] + c.v_w[1] * fx + c.v_w[2] * fy) * w;
+    const float dudx = (c.u_w[1] - u * c.inv_w[1]) * w, dudy = (c.u_w[2] - u * c.inv_w[2]) * w;
+    const float dvdx = (c.v_w[1] - v * c.inv_w[1]) * w, dvdy = (c.v_w[2] - v * c.inv_w[2]) * w;
+    const float lod = tex.lod(dudx, dvdx, dudy, dvdy);
+    const u32 level = std::min(u32(lod + 0.5f), tex.level_count() - 1);
+    const TextureLevel& l = tex.level(level);
+    const float cut = tex.alpha_cutoff() * 255.0f;
+    return {l.a.data(), float(l.width), float(l.height), i32(l.width), u32(std::ceil(cut)), lod <= 0.0f};
+}
+
 constexpr i32 kBlock = i32(kBlockSize);
 
 // Depth plane of `t` at screen point (x, y).
@@ -354,9 +483,12 @@ TW_FORCEINLINE float block_min_depth(const float* TW_RESTRICT d) {
 
 // kBounds: keep and use block_min (a separate instantiation, so the plain path is unchanged: the
 // bookkeeping costs more than it saves in scenes of small triangles).
-template <bool kWriteId, u32 kSamples, bool kBounds = false>
+// kCutout: with the alpha test of `cut` (main view only: kWriteId).
+template <bool kWriteId, u32 kSamples, bool kBounds = false, bool kCutout = false>
 void raster_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float* const* tile_depth,
-                    u32* const* tile_visibility, float* const* block_min = nullptr) {
+                    u32* const* tile_visibility, float* const* block_min = nullptr,
+                    const CutoutTest* cut = nullptr) {
+    static_assert(!kCutout || kWriteId);
     const TileSpan<kSamples> span = tile_span<kSamples>(t, tile_x0, tile_y0);
     const i32 x_end = span.x_end, y_end = span.y_end;
 
@@ -377,6 +509,20 @@ void raster_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float
                     if (!inside) continue;
                     const float z_block = depth_at(t, float(bx) + span.sx[s], float(by) + span.sy[s]);
                     const float z = z_block + t.z[1] * float(px - bx) + t.z[2] * float(py - by);
+                    if constexpr (kCutout) {
+                        // The pixel centre's texel (exact coordinates), the sample's threshold.
+                        const CutoutLevel lv = cutout_level(*cut, float(bx + 4) - t.ox, float(by + 4) - t.oy);
+                        const CutoutTest& c = *cut;
+                        const float fx = float(px) + 0.5f - t.ox, fy = float(py) + 0.5f - t.oy;
+                        const float w = 1.0f / (c.inv_w[0] + c.inv_w[1] * fx + c.inv_w[2] * fy);
+                        const float u = (c.u_w[0] + c.u_w[1] * fx + c.u_w[2] * fy) * w;
+                        const float v = (c.v_w[0] + c.v_w[1] * fx + c.v_w[2] * fy) * w;
+                        const float tx = std::min(std::max(std::floor(u * lv.w), 0.0f), lv.w - 1.0f);
+                        const float ty = std::min(std::max(std::floor(v * lv.h), 0.0f), lv.h - 1.0f);
+                        u32 thr[kSamples];
+                        cutout_thresholds<kSamples>(lv.cutoff, thr);
+                        if (u32(lv.alpha[i32(ty) * lv.w_i + i32(tx)]) < thr[s]) continue;
+                    }
                     if (z > tile_depth[s][i]) {
                         tile_depth[s][i] = z;
                         if constexpr (kWriteId) tile_visibility[s][i] = id;
@@ -394,6 +540,9 @@ void raster_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float
             i64 e[3];
             for (int k = 0; k < 3; ++k) e[k] = t.a[k] * bx + t.b[k] * by + t.c[k];
             const usize block = tile_local_index(u32(bx - tile_x0), u32(by - tile_y0));
+            [[maybe_unused]] bool have_alpha = false;
+            [[maybe_unused]] alignas(64) u8 alpha_px[kCutout ? kBlockPixels : 1];
+            [[maybe_unused]] u32 thr[kSamples];
             for (u32 s = 0; s < kSamples; ++s) {
                 BlockEdges be{};
                 bool accept;
@@ -405,6 +554,25 @@ void raster_in_tile(const DepthSetup& t, u32 id, i32 tile_x0, i32 tile_y0, float
                         continue;
                 }
                 u32* vis = kWriteId ? tile_visibility[s] + block : nullptr;
+                if constexpr (kCutout) {
+                    // The block's pixel alphas, once for all its samples.
+                    if (!have_alpha) {
+                        const CutoutLevel lv = cutout_level(*cut, float(bx + 4) - t.ox, float(by + 4) - t.oy);
+                        block_alpha(*cut, float(bx) + 0.5f - t.ox, float(by) + 0.5f - t.oy, lv, y_first, y_last,
+                                    alpha_px);
+                        cutout_thresholds<kSamples>(lv.cutoff, thr);
+                        have_alpha = true;
+                    }
+                    if (accept)
+                        raster_block_cutout<false>(z_block, t.z[1], t.z[2], id, be, y_first, y_last,
+                                                   tile_depth[s] + block, vis, alpha_px, thr[s]);
+                    else
+                        raster_block_cutout<true>(z_block, t.z[1], t.z[2], id, be, y_first, y_last,
+                                                  tile_depth[s] + block, vis, alpha_px, thr[s]);
+                    if constexpr (kBounds)
+                        block_min[s][block / kBlockPixels] = block_min_depth(tile_depth[s] + block);
+                    continue;
+                }
                 if (accept)
                     raster_block<false, kWriteId>(z_block, t.z[1], t.z[2], id, be, y_first, y_last,
                                                   tile_depth[s] + block, vis);
@@ -567,6 +735,24 @@ void raster_triangle_samples_in_tile_bounded(const DepthSetup& t, u32 id, i32 ti
     else
         raster_in_tile<true, kMaxSamples, true>(t, id, tile_x0, tile_y0, tile_depth, tile_visibility,
                                                 block_min);
+}
+
+void raster_cutout_samples_in_tile(const DepthSetup& t, const CutoutTest& cut, u32 id, i32 tile_x0, i32 tile_y0,
+                                   u32 samples, float* const* tile_depth, u32* const* tile_visibility,
+                                   float* const* block_min) {
+    if (block_min) {
+        if (samples == 1)
+            raster_in_tile<true, 1, true, true>(t, id, tile_x0, tile_y0, tile_depth, tile_visibility, block_min, &cut);
+        else
+            raster_in_tile<true, kMaxSamples, true, true>(t, id, tile_x0, tile_y0, tile_depth, tile_visibility,
+                                                          block_min, &cut);
+    } else {
+        if (samples == 1)
+            raster_in_tile<true, 1, false, true>(t, id, tile_x0, tile_y0, tile_depth, tile_visibility, nullptr, &cut);
+        else
+            raster_in_tile<true, kMaxSamples, false, true>(t, id, tile_x0, tile_y0, tile_depth, tile_visibility,
+                                                           nullptr, &cut);
+    }
 }
 
 void raster_depth_in_tile(const DepthSetup& t, i32 tile_x0, i32 tile_y0, float* tile_depth) {

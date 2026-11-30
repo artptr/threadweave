@@ -102,7 +102,7 @@ int main(int argc, char** argv) {
             if (!ao) lighting.ao.radius = 0.0f;
             if (!bloom) lighting.bloom.intensity = 0.0f;
             Stopwatch sw;
-            pipeline.render(scene.instances(), scene.camera(), lighting, fb);
+            pipeline.render(scene.instances(), scene.camera(), lighting, fb, scene.static_casters());
             const double ms = sw.elapsed_ms();
             if (f < warmup) continue;
             const FrameStats& s = pipeline.stats();

@@ -6,8 +6,23 @@
 namespace tw {
 
 void Mesh::resize_vertices(u32 n) {
+    const u32 before = vertex_count();
     px.resize(n); py.resize(n); pz.resize(n);
     nx.resize(n); ny.resize(n); nz.resize(n);
+    if (uv_enabled_) {
+        u.resize(n);
+        v.resize(n);
+        for (u32 i = before; i < n; ++i) u[i] = v[i] = 0.0f;
+    }
+}
+
+void Mesh::enable_uv() {
+    if (uv_enabled_) return;
+    uv_enabled_ = true;
+    u.resize(vertex_count());
+    v.resize(vertex_count());
+    u.fill(0.0f);
+    v.fill(0.0f);
 }
 
 namespace {
@@ -221,7 +236,10 @@ Mesh make_bipyramid(u32 sides, float radius, float top, float bottom) {
 
 void append_mesh(Mesh& dst, const Mesh& src, const Mat4& xform, Vec3 s) {
     const u32 base = dst.vertex_count();
+    if (src.has_uv()) dst.enable_uv();
     dst.resize_vertices(base + src.vertex_count());
+    if (src.has_uv())
+        for (u32 i = 0; i < src.vertex_count(); ++i) dst.set_uv(base + i, src.u[i], src.v[i]);
     for (u32 i = 0; i < src.vertex_count(); ++i) {
         // Scaling by 1 (the default) is exact: the plain rigid transform.
         const Vec3 p = transform_point(xform, {src.px[i] * s.x, src.py[i] * s.y, src.pz[i] * s.z});

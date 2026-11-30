@@ -133,3 +133,45 @@ TW_TEST(bloom_is_deterministic_across_thread_counts) {
     TW_EXPECT(h[0] == h[1]);
     TW_EXPECT(h[0] == h[2]);
 }
+
+namespace {
+
+// One row of 64 linear colours (a ramp in each channel, out of phase), composed with `grade`.
+std::vector<u32> compose_ramp(const ColorGrade* grade, const u8* lut) {
+    constexpr u32 w = 64;
+    std::vector<float> r(w), g(w), b(w);
+    for (u32 i = 0; i < w; ++i) {
+        r[i] = 0.02f + 0.04f * float(i);
+        g[i] = 0.02f + 0.04f * float((i + 21) % w);
+        b[i] = 0.02f + 0.04f * float((i + 42) % w);
+    }
+    const float* hdr[3] = {r.data(), g.data(), b.data()};
+    std::vector<u32> out(w);
+    compose_rows(hdr, BloomView{}, out.data(), w, w, 0, 1, grade, lut);
+    return out;
+}
+
+} // namespace
+
+TW_TEST(colour_grade_saturation_and_contrast) {
+    const std::vector<u32> plain = compose_ramp(nullptr, nullptr);
+    // Neutral contrast's table is the plain sRGB one.
+    std::vector<u8> lut(kGradedLutSize);
+    graded_srgb_lut(1.0f, lut.data());
+    TW_EXPECT(compose_ramp(nullptr, lut.data()) == plain);
+    // No saturation: grey.
+    ColorGrade grey;
+    grey.saturation = 0.0f;
+    for (const u32 c : compose_ramp(&grey, nullptr)) {
+        const int r = int((c >> 16) & 0xFF), g = int((c >> 8) & 0xFF), b = int(c & 0xFF);
+        TW_EXPECT(std::abs(r - g) <= 1 && std::abs(g - b) <= 1);
+    }
+    // More contrast: darks darker, lights lighter, mid grey about where it was.
+    graded_srgb_lut(1.6f, lut.data());
+    std::vector<u8> base(kGradedLutSize);
+    graded_srgb_lut(1.0f, base.data());
+    TW_EXPECT(lut[kGradedLutSize / 64] < base[kGradedLutSize / 64]);
+    TW_EXPECT(lut[kGradedLutSize * 3 / 4] > base[kGradedLutSize * 3 / 4]);
+    const u32 mid = kGradedLutSize * 21 / 100; // linear 0.21: sRGB ~0.5
+    TW_EXPECT(std::abs(int(lut[mid]) - int(base[mid])) <= 3);
+}
