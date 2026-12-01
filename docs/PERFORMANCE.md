@@ -1141,3 +1141,28 @@ changes (pixels only in the far band of trees; `threadweave --headless --scene f
 16.1 → 15.2 fps at 8 threads; shading evaluations 1.344 → 1.373 per pixel. The pictures cost raster
 time (their cutout test) more than shading. Earlier `forest` numbers in this file understate the
 scene by about this much. (10 threads here ran slower than 8 in both runs: the efficiency cores.)
+
+### 2026-12-01 — `forest`: near trees culled by their crown profile
+
+A detailed tree (needles or side-shoot cards) was culled by its bounding sphere, which for a tall
+fir holds the eye whenever the tree is within about half its height: every near tree counted as
+in view whichever way the camera looked, and the ones within 4 m sent their needle meshes (about
+half of all submitted triangles) to be transformed and rejected. Now each kind carries a crown
+profile (6 height slabs, each with the reach around the trunk axis of every triangle touching
+it), and a detailed tree is in view only if one of its slabs' spheres is (padded for the sway).
+Tree pictures keep the bounding sphere (the profile does not bound a picture baked from above).
+The view-cone test compares cosines instead of calling `acos`/`asin`.
+
+Output unchanged: 16 single frames from t = 0 to 220 s and a 150-frame walk at 1 and 8 threads
+hash as before. `tw_bench --scene forest --threads 1,8,10 --frames 60` (+20 warmup), 1280×720,
+4x MSAA, `headless`, previous build and this one back to back, before → after:
+
+| threads | frame ms        | xform        | setup        | raster+shade  | rast cpu        | shade cpu       |
+|--------:|----------------:|-------------:|-------------:|--------------:|----------------:|----------------:|
+| 1       | 471.28 → 452.91 | 36.55 → 20.81 | 42.44 → 42.02 | 387.79 → 385.56 | 137.61 → 136.89 | 235.39 → 233.75 |
+| 8       | 72.70 → 65.19   | 8.02 → 4.24  | 7.40 → 6.82  | 56.08 → 52.96 | 161.64 → 149.93 | 265.82 → 254.46 |
+| 10      | 70.10 → 65.79   | 7.88 → 4.38  | 7.12 → 6.74  | 53.86 → 53.46 | 190.49 → 187.09 | 313.65 → 314.31 |
+
+Two more 8-thread pairs: 71.51 → 66.69 and 72.57 → 68.64 ms (xform 7.97 → 4.39, 8.08 → 4.53).
+The frame time is noisy on this machine (the previous build measured 65.69 ms at 8 threads an hour
+earlier); xform is the steady part of the gain, ~3.6 ms per frame at 8 threads.

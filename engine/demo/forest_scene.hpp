@@ -40,6 +40,7 @@ private:
     static constexpr u32 kPerTree = 2 + kLeafKinds; // bark, leaves..., picture
     static constexpr u32 kAzimuths = 8, kElevations = 2;
     static constexpr u32 kViews = kAzimuths * kElevations;
+    static constexpr u32 kSlabs = 6; // height slabs of a tree's crown profile (culling)
     enum MaterialId : u32 {
         kMatGround,
         kMatBark,
@@ -68,6 +69,10 @@ private:
         Vec3 centre; // bounding sphere of the detailed version, relative to the foot
         float radius = 0.0f, top = 0.0f;
         float reach = 0.0f; // crown radius around the trunk axis
+        // Crown profile of the detailed versions, for culling: kSlabs slabs `slab_h` tall from
+        // `slab_y0` up, each with the reach around the trunk axis of every triangle touching it.
+        std::array<float, kSlabs> slab_reach{};
+        float slab_y0 = 0.0f, slab_h = 0.0f;
     };
     struct Placed {
         Vec3 foot;

@@ -1,5 +1,6 @@
 #include "demo/forest_scene.hpp"
 
+#include "core/assert.hpp"
 #include "demo/impostor_bake.hpp"
 #include "demo/procedural.hpp"
 #include "demo/undergrowth.hpp"
@@ -363,12 +364,30 @@ void ForestScene::update(double t) {
     const Vec3 fwd = normalize(camera_.target - eye);
     const float ty = std::tan(0.5f * camera_.fovy_radians);
     const float cone = std::atan(ty * std::sqrt(1.0f + 2.4f * 2.4f));
+    const float cos_cone = std::cos(cone), sin_cone = std::sin(cone);
+    TW_CHECK(cone < 0.5f * kPi);
+    // The sphere is in view if the angle off the view axis to its centre is below the cone's plus
+    // the sphere's angular radius a (sin a = radius / d); compared as cosines, without trig.
     auto in_view = [&](Vec3 c, float radius, float far) {
         const Vec3 to = c - eye;
         const float d = length(to);
         if (d - radius > far) return false;
         if (d <= radius) return true;
-        return std::acos(std::clamp(dot(to, fwd) / d, -1.0f, 1.0f)) < cone + std::asin(radius / d);
+        const float sin_a = radius / d, cos_a = std::sqrt(1.0f - sin_a * sin_a);
+        return dot(to, fwd) > d * (cos_cone * cos_a - sin_cone * sin_a);
+    };
+    // A detailed tree is in view if any slab of its crown profile is: a tall fir's bounding sphere
+    // holds every near tree, whichever way the eye looks. Each slab's sphere is padded for the
+    // sway (a tilt below 0.01 radians about the foot).
+    auto detailed_in_view = [&](const Placed& p, const Kind& kind) {
+        if (!in_view(p.centre, p.radius, kFar)) return false;
+        const float h = kind.slab_h * p.scale, pad = 0.02f * p.radius;
+        for (u32 s = 0; s < kSlabs; ++s) {
+            const float y = p.foot.y + (kind.slab_y0 + (float(s) + 0.5f) * kind.slab_h) * p.scale;
+            const float r = kind.slab_reach[s] * p.scale;
+            if (in_view({p.foot.x, y, p.foot.z}, std::sqrt(r * r + 0.25f * h * h) + pad, kFar)) return true;
+        }
+        return false;
     };
 
     for (u32 i = 0; i < kTiles; ++i)
@@ -385,14 +404,15 @@ void ForestScene::update(double t) {
         const Kind& kind = kinds_[p.kind];
         const float axis_y = std::clamp(eye.y, p.foot.y, p.foot.y + p.top);
         const float d = length(eye - Vec3{p.foot.x, axis_y, p.foot.z}) - kind.reach * p.scale;
-        const bool visible = in_view(p.centre, p.radius, kFar);
+        const u32 lod = d < kLodNeedles ? 0u : d < kLodCards ? 1u : 2u;
+        // (The profile does not bound a picture: it is baked from above too, and turned to the eye.)
+        const bool visible = lod < 2 ? detailed_in_view(p, kind) : in_view(p.centre, p.radius, kFar);
         MeshInstance& picture = inst[1 + kLeafKinds];
         picture.mesh = &no_mesh_;
         if (!visible) { // its shadow is cached (static_casters)
             for (u32 k = 0; k < 1 + kLeafKinds; ++k) inst[k].mesh = &no_mesh_;
             continue;
         }
-        const u32 lod = d < kLodNeedles ? 0u : d < kLodCards ? 1u : 2u;
         if (lod < 2) {
             // A gentle sway of the whole tree about its foot (its cached shadow stands still:
             // the sway is far below a shadow texel).
@@ -503,6 +523,30 @@ void ForestScene::bake_kinds() {
         kind.radius = 0.5f * length(hi - lo);
         kind.top = hi.y;
         kind.reach = rxz;
+        // Crown profile: each triangle widens every slab its height range touches by its farthest
+        // vertex from the axis (no point of a triangle is farther than its vertices).
+        kind.slab_y0 = lo.y;
+        kind.slab_h = (hi.y - lo.y) / float(kSlabs);
+        auto slab_of = [&](float y) {
+            return std::min(kSlabs - 1, u32(std::max(0.0f, (y - lo.y) / kind.slab_h)));
+        };
+        auto profile = [&](const Mesh& m) {
+            for (u32 t = 0; t < m.triangle_count(); ++t) {
+                float y0 = 1e30f, y1 = -1e30f, r = 0.0f;
+                for (u32 c = 0; c < 3; ++c) {
+                    const u32 v = m.indices[3 * t + c];
+                    y0 = std::min(y0, m.py[v]);
+                    y1 = std::max(y1, m.py[v]);
+                    r = std::max(r, std::sqrt(m.px[v] * m.px[v] + m.pz[v] * m.pz[v]));
+                }
+                for (u32 s = slab_of(y0); s <= slab_of(y1); ++s)
+                    kind.slab_reach[s] = std::max(kind.slab_reach[s], r);
+            }
+        };
+        for (const KindLod* kl : {&kind.needles, &kind.cards}) {
+            profile(kl->bark);
+            for (const Mesh& m : kl->leaves) profile(m);
+        }
 
         // The tree's pictures: 64 x 256 texels (1:4), 8 directions around it at eye height and
         // 8 from 25 degrees above, from the side-shoot-card level. Half the picture's height
