@@ -273,7 +273,7 @@ ForestScene::ForestScene()
             trees_.push_back(p);
         }
 
-    // --- Instances: the ground, then (bark, leaves...) per tree, set per frame by update -------
+    // --- Instances: the ground, then (bark, leaves..., picture) per tree, set per frame by update
     // The coarse terrain casts the hills' shadows for both (through its proxy); the fine tiles
     // cast nothing.
     instances_.resize(kFirstTree + kPerTree * trees_.size());
@@ -377,7 +377,6 @@ void ForestScene::update(double t) {
         instances_[p.instance].mesh = in_view(p.centre, p.radius, p.far) ? p.mesh : &no_mesh_;
 
     const float gust = 0.6f + 0.4f * std::sin(tf * 0.27f) * std::sin(tf * 0.13f + 0.7f);
-    drawn_ = {};
     for (u32 i = 0; i < trees_.size(); ++i) {
         const Placed& p = trees_[i];
         MeshInstance* inst = &instances_[kFirstTree + kPerTree * i];
@@ -394,7 +393,6 @@ void ForestScene::update(double t) {
             continue;
         }
         const u32 lod = d < kLodNeedles ? 0u : d < kLodCards ? 1u : 2u;
-        ++drawn_[lod];
         if (lod < 2) {
             // A gentle sway of the whole tree about its foot (its cached shadow stands still:
             // the sway is far below a shadow texel).
@@ -555,10 +553,6 @@ void ForestScene::bake_kinds() {
     }
 }
 
-} // namespace tw
-
-namespace tw {
-
 // Ferns everywhere (thickest on the trail's banks), grass along the trail, boulders and fallen
 // logs scattered over the wood; one instance each, after the trees'.
 void ForestScene::place_undergrowth() {
@@ -653,10 +647,6 @@ void ForestScene::place_undergrowth() {
     }
     instances_.insert(instances_.end(), extra.begin(), extra.end());
 }
-
-} // namespace tw
-
-namespace tw {
 
 // Clusters of big granite blocks, as a glacier left them: half of them near the trail (where the
 // walk sees them), the rest anywhere; each block clear of the trail, sunk to the lowest ground

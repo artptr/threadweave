@@ -10,21 +10,6 @@ namespace tw::demo {
 
 namespace {
 
-u32 push_vertex(Mesh& m, Vec3 p, Vec3 n) {
-    const u32 i = m.vertex_count();
-    m.resize_vertices(i + 1);
-    m.set_vertex(i, p, n);
-    return i;
-}
-
-void push_tri(Mesh& m, u32 a, u32 b, u32 c) {
-    const usize at = m.indices.size();
-    m.indices.resize(at + 3);
-    m.indices[at] = a;
-    m.indices[at + 1] = b;
-    m.indices[at + 2] = c;
-}
-
 // Smooth 3D noise in [-1, 1] from the 2D fbm of two planes (construction time only).
 float noise3(Vec3 p, u32 seed) {
     return 0.5f * (fbm(p.x + 0.37f * p.y, p.z, 3, seed) + fbm(p.y, p.x - 0.53f * p.z, 3, seed + 101u));

@@ -62,7 +62,6 @@ struct Fir {
     std::array<Mesh, kFirNeedleKinds> needles;
     // Shadow proxies of the sprays: one inscribed triangle each, with both windings.
     std::array<Mesh, kFirNeedleKinds> needle_shadow;
-    u32 branches = 0, sprays = 0; // sprays: shoots (or cards) carrying needles
 };
 
 Fir grow_fir(const FirParams& params);

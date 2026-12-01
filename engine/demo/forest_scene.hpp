@@ -34,18 +34,10 @@ public:
     const Lighting& lighting() const override { return lighting_; }
     std::span<const MeshInstance> static_casters() const override { return static_; }
 
-    static constexpr u32 kLods = 3; // needles, shoot cards, tree impostor
-    // Culling result of the last update (for tools and the curious).
-    u32 trees() const { return u32(trees_.size()); }
-    u32 drawn(u32 lod) const { return drawn_[lod]; }
-    // Textures: [0] side-shoot pictures, one atlas of tree pictures per kind, the trail mask, a fern
-    // frond picture.
-    std::span<const Texture> textures() const { return textures_; }
-
 private:
     static constexpr u32 kLeafKinds = demo::kFirNeedleKinds;
     static constexpr u32 kKinds = 5;
-    static constexpr u32 kPerTree = 1 + kLeafKinds; // bark, leaves...
+    static constexpr u32 kPerTree = 2 + kLeafKinds; // bark, leaves..., picture
     static constexpr u32 kAzimuths = 8, kElevations = 2;
     static constexpr u32 kViews = kAzimuths * kElevations;
     enum MaterialId : u32 {
@@ -95,6 +87,7 @@ private:
 
     std::array<Kind, kKinds> kinds_;
     demo::ShootPictures pictures_;
+    // [0] side-shoot pictures, one atlas of tree pictures per kind, the trail mask, a fern frond picture.
     std::vector<Texture> textures_;
     std::vector<Placed> trees_;
     Mesh terrain_, terrain_shadow_;
@@ -126,7 +119,6 @@ private:
     std::vector<MeshInstance> instances_;
     Camera camera_;
     Lighting lighting_;
-    std::array<u32, kLods> drawn_{};
     std::vector<MeshInstance> static_; // shadow casters that never move (cached shadows)
 };
 

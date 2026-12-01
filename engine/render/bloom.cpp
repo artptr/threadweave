@@ -24,10 +24,6 @@ TW_FORCEINLINE float bright_weight(float lum, float threshold, float knee) {
     return std::max(soft, lum - threshold) / std::max(lum, 1e-5f);
 }
 
-TW_FORCEINLINE float luminance(float r, float g, float b) {
-    return 0.2126f * r + 0.7152f * g + 0.0722f * b;
-}
-
 // Separable 5-tap binomial blur of one row: out[x] = (in[x-2] + 4 in[x-1] + 6 in[x] + 4 in[x+1]
 // + in[x+2]) / 16, indices clamped to the row. The interior loop has no clamps, so it vectorizes.
 void blur_row(const float* TW_RESTRICT in, float* TW_RESTRICT out, u32 w) {

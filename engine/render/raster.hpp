@@ -3,6 +3,8 @@
 #include "core/types.hpp"
 #include "render/framebuffer.hpp"
 
+#include <algorithm>
+
 namespace tw {
 
 class Texture;
@@ -16,6 +18,21 @@ inline constexpr i32 kSubpixel = 1 << kSubpixelBits;
 
 // Clipping 3 vertices against 5 planes yields at most 8 vertices -> 6 fan triangles.
 inline constexpr int kMaxClippedTriangles = 6;
+
+// Triangles per setup chunk: enough chunks to load-balance (several per thread), few enough that
+// per-tile bin walking stays cheap.
+inline u32 triangle_grain(u32 triangles, unsigned threads) {
+    constexpr u32 kMinTriangleGrain = 512;
+    const u32 jobs = threads * 8;
+    return std::max(kMinTriangleGrain, (triangles + jobs - 1) / jobs);
+}
+
+TW_FORCEINLINE float min3(float a, float b, float c) {
+    return std::min(a, std::min(b, c));
+}
+TW_FORCEINLINE float max3(float a, float b, float c) {
+    return std::max(a, std::max(b, c));
+}
 
 struct ClipVertex {
     float x, y, z, w;

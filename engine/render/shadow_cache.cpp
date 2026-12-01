@@ -13,10 +13,6 @@ namespace tw {
 namespace {
 
 constexpr i32 kTile = i32(kTileSize);
-constexpr u32 kMinGrain = 512;
-
-TW_FORCEINLINE float min3(float a, float b, float c) { return std::min(a, std::min(b, c)); }
-TW_FORCEINLINE float max3(float a, float b, float c) { return std::max(a, std::max(b, c)); }
 
 const Mesh& caster_mesh(const MeshInstance& m, bool far) {
     if (far && m.shadow_mesh_far) return *m.shadow_mesh_far;
@@ -151,7 +147,7 @@ void ShadowCache::render_tiles(u32 c, const Window& w, std::span<const Pending> 
     const Viewport vp = Viewport::make(vp_size, vp_size);
     const float k = 2.0f / float(vp_size);
     const float ox = float(rx * kTile + i32(vp_size / 2)), oy = -float(ry * kTile + i32(vp_size / 2));
-    const float inv_t = w.inv_texel, texel = w.texel;
+    const float texel = w.texel, inv_t = 1.0f / texel;
     // Light-space rectangle of the pending tiles (y up: global texel y runs down).
     const float x0 = float(rx * kTile) * texel, x1 = float((mx + 1) * kTile) * texel;
     const float y0 = -float((my + 1) * kTile) * texel, y1 = -float(ry * kTile) * texel;
@@ -201,8 +197,7 @@ void ShadowCache::render_tiles(u32 c, const Window& w, std::span<const Pending> 
     });
 
     // Setup and bin into the pending tiles, per triangle chunk.
-    const u32 jobs = jobs_.thread_count() * 8;
-    const u32 grain = std::max(kMinGrain, (triangles + jobs - 1) / jobs);
+    const u32 grain = triangle_grain(triangles, jobs_.thread_count());
     const u32 chunks = JobSystem::chunk_count(triangles, grain);
     const usize n_tiles = tiles.size();
     if (setups_.size() < chunks) setups_.resize(chunks);

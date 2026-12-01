@@ -9,6 +9,22 @@
 // Construction-time mesh building helpers shared by the demo scenes.
 namespace tw::demo {
 
+// One vertex appended; returns its index.
+inline u32 push_vertex(Mesh& m, Vec3 p, Vec3 n) {
+    const u32 i = m.vertex_count();
+    m.resize_vertices(i + 1);
+    m.set_vertex(i, p, n);
+    return i;
+}
+
+inline void push_tri(Mesh& m, u32 a, u32 b, u32 c) {
+    const usize at = m.indices.size();
+    m.indices.resize(at + 3);
+    m.indices[at] = a;
+    m.indices[at + 1] = b;
+    m.indices[at + 2] = c;
+}
+
 // Flat quad a-b-c-d; the winding is flipped if needed so the face points along `out`.
 inline void add_quad(Mesh& m, Vec3 a, Vec3 b, Vec3 c, Vec3 d, Vec3 out) {
     Vec3 n = normalize(cross(b - a, c - a));

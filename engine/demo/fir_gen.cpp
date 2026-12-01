@@ -12,21 +12,6 @@ namespace tw::demo {
 
 namespace {
 
-u32 push_vertex(Mesh& m, Vec3 p, Vec3 n) {
-    const u32 i = m.vertex_count();
-    m.resize_vertices(i + 1);
-    m.set_vertex(i, p, n);
-    return i;
-}
-
-void push_tri(Mesh& m, u32 a, u32 b, u32 c) {
-    const usize at = m.indices.size();
-    m.indices.resize(at + 3);
-    m.indices[at] = a;
-    m.indices[at + 1] = b;
-    m.indices[at + 2] = c;
-}
-
 // Tube through pts with ring radii rad, `sides` vertices per ring, frames from a fixed reference
 // (fine for the near-vertical trunk). Closed by a point at the end.
 void add_trunk(Mesh& m, const std::vector<Vec3>& pts, const std::vector<float>& rad, u32 sides) {
@@ -53,6 +38,39 @@ void add_trunk(Mesh& m, const std::vector<Vec3>& pts, const std::vector<float>& 
     for (u32 s = 0; s < sides; ++s) push_tri(m, last + s, tip, last + (s + 1) % sides);
 }
 
+// `outward` turned to the side of a shoot's upper side `up`: where its shading normals lean.
+Vec3 lean_dir(Vec3 up, Vec3 outward) {
+    return dot(up, outward) >= 0.0f ? outward : -outward;
+}
+
+// Shading normal `h` bent towards `o` by `bend`.
+Vec3 bend_normal(Vec3 h, Vec3 o, float bend) {
+    return normalize(h * (1.0f - bend) + o * bend);
+}
+
+// Upper side of a shoot along d: towards the sky, rolled a little at random.
+Vec3 shoot_up(Vec3 d, Rng& rng) {
+    Vec3 up = Vec3{0, 1, 0} - d * d.y;
+    up = dot(up, up) < 1e-4f ? Vec3{1, 0, 0} : normalize(up);
+    return normalize(up + cross(d, up) * rng.range(-0.3f, 0.3f));
+}
+
+// The third-order shoots on a side shoot from `at` along `sd` (upper side `sup`), `len` long: pairs
+// spread in its plane like the barbs of a feather. Calls emit(at2, d2, up2, len2, s2) for each,
+// s2 its distance along the side shoot; a caller's own random draws in `emit` follow up2's.
+template <class Emit>
+void sub_shoots(Rng& rng, Vec3 at, Vec3 sd, Vec3 sup, float len, float sub_step, Emit&& emit) {
+    const Vec3 sside = cross(sd, sup);
+    for (float s2 = 0.15f * len; s2 < len - 0.05f; s2 += sub_step * rng.range(0.8f, 1.2f)) {
+        const float l2 = std::min(0.24f, 0.06f + 0.4f * (len - s2)) * rng.range(0.75f, 1.15f);
+        for (float sign2 : {1.0f, -1.0f}) {
+            const Vec3 d2 = normalize(sd * 0.7f + sside * (sign2 * 0.7f) + sup * 0.12f);
+            const Vec3 up2 = shoot_up(d2, rng);
+            emit(at + sd * s2, d2, up2, l2, s2);
+        }
+    }
+}
+
 // Needles around a shoot from `base` along `d` (unit, `up` ⟂ d its upper side), `len` long,
 // `per_step` of them every `step` in a spiral (golden-angle turns), leaving the twig forwards at
 // ~50 degrees, `nl` long. Each is a flat ribbon of two triangles, `width` wide at the twig and a
@@ -62,7 +80,7 @@ void add_trunk(Mesh& m, const std::vector<Vec3>& pts, const std::vector<float>& 
 void add_needles(Mesh& m, Vec3 base, Vec3 d, Vec3 up, float len, float nl, float step, u32 per_step,
                  float width, Vec3 outward, float bend) {
     const Vec3 s = cross(d, up);
-    const Vec3 o = dot(up, outward) >= 0.0f ? outward : -outward;
+    const Vec3 o = lean_dir(up, outward);
     u32 k = 0;
     for (float t = 0.0f; t < len - 0.3f * step; t += step, ++k) {
         const float u = t / len;
@@ -80,7 +98,7 @@ void add_needles(Mesh& m, Vec3 base, Vec3 d, Vec3 up, float len, float nl, float
             const Vec3 root = base + d * (t + step * float(j) / float(per_step)) + r * 0.003f;
             const Vec3 tip = root + dir * taper;
             const Vec3 wb = across * width, wt = across * (0.35f * width);
-            const Vec3 n = normalize(face * (1.0f - bend) + o * bend);
+            const Vec3 n = bend_normal(face, o, bend);
             const u32 i = m.vertex_count();
             push_vertex(m, root - wb, n);
             push_vertex(m, root + wb, n);
@@ -99,8 +117,8 @@ void add_card(Mesh& m, Vec3 base, Vec3 d, Vec3 up, float len, float wid, Vec3 ou
     const Vec3 s = cross(d, up);
     const float w = 0.5f * wid, roof = 0.35f * w;
     auto edge = [&](float t, float side) { return base + d * (t * len) + s * (side * w) - up * roof; };
-    const Vec3 o = dot(up, outward) >= 0.0f ? outward : -outward;
-    auto bent = [&](Vec3 h) { return normalize(h * (1.0f - bend) + o * bend); };
+    const Vec3 o = lean_dir(up, outward);
+    auto bent = [&](Vec3 h) { return bend_normal(h, o, bend); };
     const u32 i0 = m.vertex_count();
     const Vec3 p[5] = {base, base + d * (0.5f * len), base + d * len, edge(0.45f, 1.0f), edge(0.45f, -1.0f)};
     const Vec3 nm = bent(up);
@@ -119,8 +137,7 @@ void add_card(Mesh& m, Vec3 base, Vec3 d, Vec3 up, float len, float wid, Vec3 ou
 void add_picture_card(Mesh& m, Vec3 base, Vec3 d, Vec3 up, float len, const float rect[4], Vec3 outward,
                       float bend) {
     const Vec3 s = cross(d, up);
-    const Vec3 o = dot(up, outward) >= 0.0f ? outward : -outward;
-    const Vec3 n = normalize(up * (1.0f - bend) + o * bend);
+    const Vec3 n = bend_normal(up, lean_dir(up, outward), bend);
     const Vec3 b0 = base - d * (kCardBack * len), b1 = base + d * (kCardFront * len);
     const float hw = kCardHalfWidth * len;
     // u along d; v from the shoot's left (-s, seen from above) to its right (+s).
@@ -131,15 +148,10 @@ void add_picture_card(Mesh& m, Vec3 base, Vec3 d, Vec3 up, float len, const floa
         push_vertex(m, p[k], n);
         m.set_uv(i0 + k, u[k], v[k]);
     }
-    // Counter-clockwise seen from +up.
-    const bool ccw = dot(cross(p[1] - p[0], p[2] - p[0]), up) > 0.0f;
-    if (ccw) {
-        push_tri(m, i0, i0 + 1, i0 + 2);
-        push_tri(m, i0, i0 + 2, i0 + 3);
-    } else {
-        push_tri(m, i0, i0 + 2, i0 + 1);
-        push_tri(m, i0, i0 + 3, i0 + 2);
-    }
+    // p runs clockwise seen from +up (cross(d, s) = -up for up ⟂ d), so 0-2-1, 0-3-2 is
+    // counter-clockwise from +up.
+    push_tri(m, i0, i0 + 2, i0 + 1);
+    push_tri(m, i0, i0 + 3, i0 + 2);
 }
 
 // Shadow proxy of a shoot with its needles: one triangle inside its outline, both windings.
@@ -203,12 +215,6 @@ Fir grow_fir(const FirParams& P) {
         const float pick = rng.next();
         return pick < 0.65f - 0.45f * outer ? 0u : (pick < 0.92f - 0.3f * outer ? 1u : 2u);
     };
-    // Upper side of a shoot along d: towards the sky, rolled a little at random.
-    auto shoot_up = [&](Vec3 d) {
-        Vec3 up = Vec3{0, 1, 0} - d * d.y;
-        up = dot(up, up) < 1e-4f ? Vec3{1, 0, 0} : normalize(up);
-        return normalize(up + cross(d, up) * rng.range(-0.3f, 0.3f));
-    };
     TW_CHECK(P.detail != 1 || P.pictures != nullptr);
     if (P.detail == 1)
         for (Mesh& m : fir.needles) m.enable_uv();
@@ -223,7 +229,6 @@ Fir grow_fir(const FirParams& P) {
         else
             add_card(fir.needles[kind], at, d, up, len, 1.6f * nl, outward, P.normal_bend);
         add_shoot_shadow(fir.needle_shadow[kind], at, d, up, len, 1.6f * nl);
-        ++fir.sprays;
     };
 
     struct SubShoot {
@@ -257,7 +262,6 @@ Fir grow_fir(const FirParams& P) {
                 bd.push_back(d);
                 bp.push_back(bp.back() + d * (L / float(segs)));
             }
-            ++fir.branches;
             if (P.branch_sides > 0) {
                 const float r0 = std::min(trunk_r * 0.5f, 0.008f + 0.012f * L);
                 for (u32 s = 0; s < segs; ++s) {
@@ -278,21 +282,15 @@ Fir grow_fir(const FirParams& P) {
                 const float len = std::min(0.75f, 0.14f + 0.45f * (L - s)) * rng.range(0.75f, 1.15f);
                 for (float sign : {1.0f, -1.0f}) {
                     const Vec3 sd = normalize(d * 0.75f + side * (sign * 0.66f) + Vec3{0, -0.12f * u, 0});
-                    const Vec3 sup = shoot_up(sd);
-                    const Vec3 sside = cross(sd, sup);
+                    const Vec3 sup = shoot_up(sd, rng);
                     const u32 kind = spray_kind(t, u);
                     subs.clear();
                     float spread = 0.0f; // how far the third-order shoots reach sideways
-                    for (float s2 = 0.15f * len; s2 < len - 0.05f; s2 += P.sub_step * rng.range(0.8f, 1.2f)) {
-                        const float l2 = std::min(0.24f, 0.06f + 0.4f * (len - s2)) * rng.range(0.75f, 1.15f);
-                        for (float sign2 : {1.0f, -1.0f}) {
-                            const Vec3 d2 = normalize(sd * 0.7f + sside * (sign2 * 0.7f) + sup * 0.12f);
-                            const Vec3 up2 = shoot_up(d2);
-                            const u32 kind2 = spray_kind(t + 0.3f * s2 / len, u);
-                            subs.push_back({at + sd * s2, d2, up2, l2, kind2});
-                            spread = std::max(spread, 0.7f * l2);
-                        }
-                    }
+                    sub_shoots(rng, at, sd, sup, len, P.sub_step,
+                               [&](Vec3 at2, Vec3 d2, Vec3 up2, float l2, float s2) {
+                                   subs.push_back({at2, d2, up2, l2, spray_kind(t + 0.3f * s2 / len, u)});
+                                   spread = std::max(spread, 0.7f * l2);
+                               });
                     if (P.detail == 0) {
                         put_shoot(at, sd, sup, len, outward, kind);
                         for (const SubShoot& q : subs) put_shoot(q.at, q.d, q.up, q.len, outward, q.kind);
@@ -304,23 +302,21 @@ Fir grow_fir(const FirParams& P) {
                             if (std::fabs(pics.length[k] - len) < std::fabs(pics.length[v] - len)) v = k;
                         add_picture_card(fir.needles[kind], at, sd, sup, len, pics.rect[v], outward, P.normal_bend);
                         add_shoot_shadow(fir.needle_shadow[kind], at, sd, sup, len, 2.0f * spread + nl);
-                        ++fir.sprays;
                     } else { // one card for the shoot and everything on it
                         const float wid = std::max(1.6f * nl, 2.0f * spread + nl) * P.card_scale;
                         add_card(fir.needles[kind], at, sd, sup, len, wid, outward, P.normal_bend);
                         add_shoot_shadow(fir.needle_shadow[kind], at, sd, sup, len, wid);
-                        ++fir.sprays;
                     }
                 }
             }
             // Needles along the branch itself, beyond its bare, shaded inner part, and its tip.
             for (u32 sg = 1; sg < segs; ++sg) {
-                const Vec3 up = shoot_up(bd[sg]);
+                const Vec3 up = shoot_up(bd[sg], rng);
                 put_shoot(bp[sg], bd[sg], up, 1.05f * L / float(segs), outward,
                           spray_kind((float(sg) + 0.5f) / float(segs), u));
             }
             const float lead = std::min(0.5f, 0.2f + 0.2f * L);
-            const Vec3 up = shoot_up(bd[segs - 1]);
+            const Vec3 up = shoot_up(bd[segs - 1], rng);
             put_shoot(bp[segs] - bd[segs - 1] * (0.6f * lead), bd[segs - 1], up, lead, outward, spray_kind(1.0f, u));
         }
     }
@@ -329,7 +325,7 @@ Fir grow_fir(const FirParams& P) {
         const float a = kTwoPi * float(k) / 5.0f + rng.range(-0.3f, 0.3f);
         const auto [c, r] = trunk_at(H - 0.9f + 0.15f * float(k));
         const Vec3 d = normalize(Vec3{0.45f * std::cos(a), 1.0f, 0.45f * std::sin(a)});
-        put_shoot(c, d, shoot_up(d), 0.5f, normalize(Vec3{std::cos(a), 1.0f, std::sin(a)}), 2u);
+        put_shoot(c, d, shoot_up(d, rng), 0.5f, normalize(Vec3{std::cos(a), 1.0f, std::sin(a)}), 2u);
     }
     return fir;
 }
@@ -337,25 +333,16 @@ Fir grow_fir(const FirParams& P) {
 Mesh side_shoot_needles(const FirParams& P, float len, u64 seed, bool plain) {
     Rng rng{seed * 0x9e3779b97f4a7c15ull + 0x77ull};
     Mesh m;
-    const Vec3 sd{1, 0, 0}, sup{0, 1, 0}, sside = cross(sd, sup);
+    const Vec3 sd{1, 0, 0}, sup{0, 1, 0};
     const float nl = P.needle_length;
-    auto shoot_up = [&](Vec3 d) {
-        Vec3 up = Vec3{0, 1, 0} - d * d.y;
-        up = normalize(up);
-        return normalize(up + cross(d, up) * rng.range(-0.3f, 0.3f));
-    };
     add_needles(m, {0, 0, 0}, sd, sup, len, nl, P.needle_step, P.needles_per_step, P.needle_width, sup,
                 P.normal_bend);
     if (plain) return m;
     // The same third-order shoots as grow_fir's.
-    for (float s2 = 0.15f * len; s2 < len - 0.05f; s2 += P.sub_step * rng.range(0.8f, 1.2f)) {
-        const float l2 = std::min(0.24f, 0.06f + 0.4f * (len - s2)) * rng.range(0.75f, 1.15f);
-        for (float sign2 : {1.0f, -1.0f}) {
-            const Vec3 d2 = normalize(sd * 0.7f + sside * (sign2 * 0.7f) + sup * 0.12f);
-            add_needles(m, sd * s2, d2, shoot_up(d2), l2, nl, P.needle_step, P.needles_per_step, P.needle_width,
-                        sup, P.normal_bend);
-        }
-    }
+    sub_shoots(rng, {0, 0, 0}, sd, sup, len, P.sub_step, [&](Vec3 at2, Vec3 d2, Vec3 up2, float l2, float) {
+        add_needles(m, at2, d2, up2, l2, nl, P.needle_step, P.needles_per_step, P.needle_width, sup,
+                    P.normal_bend);
+    });
     return m;
 }
 

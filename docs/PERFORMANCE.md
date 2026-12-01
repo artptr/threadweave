@@ -1112,3 +1112,32 @@ Follow-up: the misty look is reverted in `forest` (dense fog would also dim the 
 the shading does not model, so sunlit patches under thick fog looked wrong). Lighting, materials
 and far limit are back to the cached-shadows version: its walk frame hashes again
 (c112e774a962a399 at t ≈ 50 s). `ColorGrade` and `Lighting::fog_sky` stay in the engine, unused.
+
+### 2026-12-01 — `engine/` cleanup pass (forest commit); `forest` per-tree instance slots
+
+Cleanup of the forest commit's engine code, output unchanged (every scene's hash, and a 90-frame
+`forest` walk at 1 and 8 threads, match the previous build): dead code dropped (`ForestScene`'s
+per-frame LOD counters and accessors, `Fir::branches/sprays`, `Texture::alpha_texel`,
+`srgb_to_linear(u8)`, an unused shadow-setup local and cache member); shared helpers instead of
+copies (`push_vertex`/`push_tri` in `demo/geometry.hpp`; `triangle_grain`, `min3`, `max3` in
+`render/raster.hpp`; `luminance` in `render/shading.hpp`; the plain sRGB table built by
+`graded_srgb_lut(1)`; one third-order shoot walk for `grow_fir` and the picture bake). The shadow
+cache is now filled in its own step (`Pipeline::update_shadow_cache`) inside the timed shadow
+stage instead of inside cascade fitting.
+
+Fix: `ForestScene` reserved `1 + kLeafKinds` instances per tree but used `2 + kLeafKinds` (bark,
+leaves, picture), so each tree's picture overwrote the next tree's bark slot and the last tree's
+was written past the instance array. Distant trees' pictures were never drawn. Only `forest`
+changes (pixels only in the far band of trees; `threadweave --headless --scene forest --frames 1
+--start 50` hash 1c4b40de7dd3b333). `tw_bench --scene forest --threads 1,8,10 --frames 60`
+(+20 warmup), 1280×720, 4x MSAA, `headless`, before → after:
+
+| threads | frame ms        | xform        | shadow      | setup        | raster+shade  | rast cpu        | shade cpu       |
+|--------:|----------------:|-------------:|------------:|-------------:|--------------:|----------------:|----------------:|
+| 1       | 427.05 → 464.27 | 35.24 → 35.21 | 4.44 → 4.41 | 41.70 → 42.66 | 345.67 → 381.99 | 118.77 → 136.27 | 213.13 → 231.23 |
+| 8       | 62.09 → 65.69   | 7.14 → 7.08  | 1.13 → 1.13 | 6.80 → 6.93  | 47.02 → 50.55 | 129.80 → 144.72 | 228.11 → 240.67 |
+| 10      | 69.05 → 69.83   | 8.30 → 7.53  | 1.28 → 1.22 | 7.54 → 7.46  | 51.93 → 53.61 | 178.20 → 181.69 | 301.25 → 310.55 |
+
+16.1 → 15.2 fps at 8 threads; shading evaluations 1.344 → 1.373 per pixel. The pictures cost raster
+time (their cutout test) more than shading. Earlier `forest` numbers in this file understate the
+scene by about this much. (10 threads here ran slower than 8 in both runs: the efficiency cores.)

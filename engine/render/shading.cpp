@@ -25,11 +25,7 @@ constexpr int kSrgbLutSize = 1 << kSrgbLutBits;
 const std::array<u8, kSrgbLutSize>& srgb_lut() {
     static const std::array<u8, kSrgbLutSize> lut = [] {
         std::array<u8, kSrgbLutSize> t{};
-        for (int i = 0; i < kSrgbLutSize; ++i) {
-            const double c = double(i) / double(kSrgbLutSize - 1);
-            const double s = c <= 0.0031308 ? c * 12.92 : 1.055 * std::pow(c, 1.0 / 2.4) - 0.055;
-            t[usize(i)] = static_cast<u8>(std::clamp(s * 255.0 + 0.5, 0.0, 255.0));
-        }
+        graded_srgb_lut(1.0f, t.data()); // contrast 1 adds exactly 0
         return t;
     }();
     return lut;
@@ -519,12 +515,13 @@ struct Shaded {
 
 // The procedural materials are out of line: they are large, and keeping them out of
 // shade_point leaves the code of the other materials as it was.
-// kFoliage with any of param[0..2] set (see ShadingModel).
-TW_NOINLINE Shaded shade_leaves(const MaterialDesc& m, const PointConsts& pc, const Surface& s) {
+// kFoliage with any of param[0..2] set (see ShadingModel). `tint`: the texture colour (1, 1, 1
+// untextured), which tints the leaves' own colours.
+TW_NOINLINE Shaded shade_leaves(const MaterialDesc& m, Vec3 tint, const PointConsts& pc, const Surface& s) {
     const Vec3 pos = s.pos, n = s.n, v = s.v, key = s.key, key_dir = s.key_dir, fill = s.fill;
     const float dist = s.dist, spec = s.spec, ao = s.ao;
     const float var = std::sin(pos.x * 1.7f + pos.z * 1.3f) * std::sin(pos.z * 0.9f - pos.x * 0.4f);
-    Vec3 albedo = m.base * (0.8f + 0.4f * var);
+    Vec3 albedo = m.base * tint * (0.8f + 0.4f * var);
     if (m.param[1] > 0.0f) {
         // Blotches of a second leaf colour, then leaf clumps: bright tufts and dark gaps
         // between them, faded out before they would alias in the distance.
@@ -1366,14 +1363,7 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     }
     case ShadingModel::kFoliage: {
         if (m.param[0] > 0.0f || m.param[1] > 0.0f || m.param[2] > 0.0f || m.param[3] > 0.0f) {
-            Shaded r;
-            if (m.texture >= 0) { // the texture tints the leaves' own colours
-                MaterialDesc tinted = m;
-                tinted.base = m.base * tex_color;
-                r = shade_leaves(tinted, pc, surf);
-            } else {
-                r = shade_leaves(m, pc, surf);
-            }
+            const Shaded r = shade_leaves(m, tex_color, pc, surf);
             c = r.c;
             albedo = r.albedo;
             if (m.param[3] > 0.0f) {
@@ -1966,7 +1956,7 @@ void compose_rows(const float* const hdr[3], const BloomView& bloom, u32* color,
                 float* TW_RESTRICT g = t[1];
                 float* TW_RESTRICT b = t[2];
                 for (u32 i = 0; i < n; ++i) {
-                    const float l = 0.2126f * r[i] + 0.7152f * g[i] + 0.0722f * b[i];
+                    const float l = luminance(r[i], g[i], b[i]);
                     r[i] = clamp01((l + (r[i] - l) * sat) * tr);
                     g[i] = clamp01((l + (g[i] - l) * sat) * tg);
                     b[i] = clamp01((l + (b[i] - l) * sat) * tb);

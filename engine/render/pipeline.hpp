@@ -128,11 +128,11 @@ private:
 
     void transform(std::span<const MeshInstance> instances, std::span<const MaterialDesc> materials,
                    const Mat4& view_proj, bool transmit);
-    u32 triangle_grain(u32 triangles) const;
     void assign_fragment_slots(u32 tiles);
     FragmentTile fragment_tile(u32 slot);
     void fit_shadow_cascades(const ShadowSettings& settings, Vec3 key_dir, const Camera& camera, float aspect,
                              std::span<const MeshInstance> static_casters);
+    void update_shadow_cache(const ShadowSettings& settings);
     void layout_shadow_maps(const ShadowSettings& settings, const Lighting& lighting);
     void shadow_setup_and_bin(const Lighting& lighting);
     void assign_transmit_slots();

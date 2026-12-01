@@ -63,8 +63,6 @@ public:
     float lod(float dudx, float dvdx, float dudy, float dvdy) const;
     // Trilinear sample (bilinear on the two nearest levels) at fractional level `lod`.
     TexelSample sample(float u, float v, float lod) const;
-    // Alpha of the nearest texel of a level, 0..255 (the cutout test).
-    u8 alpha_texel(u32 level, float u, float v) const;
 
     static constexpr u32 kMaxLevels = 14;
 
@@ -73,8 +71,5 @@ private:
     u32 level_count_ = 0;
     float alpha_cutoff_ = 0.5f;
 };
-
-// sRGB-encoded byte to linear (table).
-float srgb_to_linear(u8 c);
 
 } // namespace tw

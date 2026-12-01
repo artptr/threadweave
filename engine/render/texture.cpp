@@ -34,8 +34,8 @@ bool is_pow2(u32 x) { return x != 0 && (x & (x - 1)) == 0; }
 // Float planes of one level while building.
 struct Planes {
     u32 w = 0, h = 0;
-    std::vector<float> r, g, b, a, nx, ny, nz;
-    bool normals = false;
+    std::vector<float> r, g, b, a, nx, ny, nz; // nx, ny, nz empty without normals
+    bool normals() const { return !nx.empty(); }
 };
 
 // Fills the colour and normal of empty texels (alpha 0) from visible neighbours, `passes` texels
@@ -61,7 +61,7 @@ void dilate(Planes& p, u32 passes) {
                     r += p.r[j];
                     g += p.g[j];
                     b += p.b[j];
-                    if (p.normals) {
+                    if (p.normals()) {
                         nx += p.nx[j];
                         ny += p.ny[j];
                         nz += p.nz[j];
@@ -73,7 +73,7 @@ void dilate(Planes& p, u32 passes) {
                 p.r[i] = r * s;
                 p.g[i] = g * s;
                 p.b[i] = b * s;
-                if (p.normals) {
+                if (p.normals()) {
                     const Vec3 v = normalize(Vec3{nx, ny, nz});
                     p.nx[i] = v.x;
                     p.ny[i] = v.y;
@@ -99,10 +99,9 @@ Planes downsample(const Planes& s, float cutoff, float target) {
     Planes d;
     d.w = std::max(1u, s.w / 2);
     d.h = std::max(1u, s.h / 2);
-    d.normals = s.normals;
     const usize n = usize(d.w) * d.h;
     for (std::vector<float>* v : {&d.r, &d.g, &d.b, &d.a}) v->resize(n);
-    if (d.normals)
+    if (s.normals())
         for (std::vector<float>* v : {&d.nx, &d.ny, &d.nz}) v->resize(n);
     for (u32 y = 0; y < d.h; ++y)
         for (u32 x = 0; x < d.w; ++x) {
@@ -114,7 +113,7 @@ Planes downsample(const Planes& s, float cutoff, float target) {
                 r += s.r[j] * wgt;
                 g += s.g[j] * wgt;
                 b += s.b[j] * wgt;
-                if (s.normals) {
+                if (s.normals()) {
                     nx += s.nx[j] * wgt;
                     ny += s.ny[j] * wgt;
                     nz += s.nz[j] * wgt;
@@ -127,7 +126,7 @@ Planes downsample(const Planes& s, float cutoff, float target) {
             d.g[i] = g / wsum;
             d.b[i] = b / wsum;
             d.a[i] = a * 0.25f;
-            if (d.normals) {
+            if (d.normals()) {
                 const Vec3 v = normalize(Vec3{nx, ny, nz});
                 d.nx[i] = v.x;
                 d.ny[i] = v.y;
@@ -154,14 +153,14 @@ void store(const Planes& p, TextureLevel& l) {
     l.height = p.h;
     const usize n = usize(p.w) * p.h;
     for (AlignedArray<u8>* v : {&l.r, &l.g, &l.b, &l.a}) v->resize(n);
-    if (p.normals)
+    if (p.normals())
         for (AlignedArray<u8>* v : {&l.nx, &l.ny, &l.nz}) v->resize(n);
     for (usize i = 0; i < n; ++i) {
         l.r[i] = encode_srgb(p.r[i]);
         l.g[i] = encode_srgb(p.g[i]);
         l.b[i] = encode_srgb(p.b[i]);
         l.a[i] = encode_unit(p.a[i]);
-        if (p.normals) {
+        if (p.normals()) {
             l.nx[i] = encode_signed(p.nx[i]);
             l.ny[i] = encode_signed(p.ny[i]);
             l.nz[i] = encode_signed(p.nz[i]);
@@ -171,10 +170,6 @@ void store(const Planes& p, TextureLevel& l) {
 
 } // namespace
 
-float srgb_to_linear(u8 c) {
-    return kSrgbToLinear[c];
-}
-
 Texture Texture::build(const TextureSource& src, float alpha_cutoff, u32 dilate_passes) {
     TW_CHECK(is_pow2(src.width) && is_pow2(src.height));
     TW_CHECK(src.r && src.g && src.b);
@@ -183,7 +178,6 @@ Texture Texture::build(const TextureSource& src, float alpha_cutoff, u32 dilate_
     Planes p;
     p.w = src.width;
     p.h = src.height;
-    p.normals = src.nx != nullptr;
     const usize n = usize(p.w) * p.h;
     p.r.assign(src.r, src.r + n);
     p.g.assign(src.g, src.g + n);
@@ -192,7 +186,7 @@ Texture Texture::build(const TextureSource& src, float alpha_cutoff, u32 dilate_
         p.a.assign(src.a, src.a + n);
     else
         p.a.assign(n, 1.0f);
-    if (p.normals) {
+    if (src.nx) {
         p.nx.assign(src.nx, src.nx + n);
         p.ny.assign(src.ny, src.ny + n);
         p.nz.assign(src.nz, src.nz + n);
@@ -276,13 +270,6 @@ TexelSample Texture::sample(float u, float v, float lod) const {
     const float l2 = dot(s.normal, s.normal);
     s.normal = l2 > 1e-6f ? s.normal * (1.0f / std::sqrt(l2)) : Vec3{0.0f, 0.0f, 1.0f};
     return s;
-}
-
-u8 Texture::alpha_texel(u32 level, float u, float v) const {
-    const TextureLevel& l = levels_[std::min(level, level_count_ - 1)];
-    const i32 x = std::clamp(i32(std::floor(u * float(l.width))), 0, i32(l.width) - 1);
-    const i32 y = std::clamp(i32(std::floor(v * float(l.height))), 0, i32(l.height) - 1);
-    return l.a[usize(y) * l.width + usize(x)];
 }
 
 } // namespace tw

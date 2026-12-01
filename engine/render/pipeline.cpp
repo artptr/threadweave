@@ -15,7 +15,6 @@ constexpr u32 kVertexGrain = 4096;
 constexpr u32 kNoSlot = 0xFFFFFFFFu;
 // Per-tile CPU times: raster, shade, AO, shafts.
 constexpr u32 kTileTimes = 4;
-constexpr u32 kMinTriangleGrain = 512;
 
 // Vertex transform over SoA streams. Plain fixed-shape loop with restrict pointers: the
 // compiler turns this into SIMD on every target without intrinsics.
@@ -75,13 +74,6 @@ void light_space_range(Vec3 right, Vec3 up, Vec3 fwd, u32 begin, u32 end, const 
         ly[i] = up.x * x + up.y * y + up.z * z;
         ld[i] = fwd.x * x + fwd.y * y + fwd.z * z;
     }
-}
-
-TW_FORCEINLINE float min3(float a, float b, float c) {
-    return std::min(a, std::min(b, c));
-}
-TW_FORCEINLINE float max3(float a, float b, float c) {
-    return std::max(a, std::max(b, c));
 }
 
 // Appends setup index `local` to the bins of the tiles (of a map `tiles_x` tiles wide) that the
@@ -177,10 +169,14 @@ void Pipeline::render(std::span<const MeshInstance> instances, const Camera& cam
 
     if (shadows) {
         sw.reset();
+        if (caching_) {
+            update_shadow_cache(ss);
+            stats_.shadow_cache_ms = sw.elapsed_ms();
+        }
         shadow_setup_and_bin(lighting);
         assign_transmit_slots();
         shadow_raster(materials, normalize(lighting.key_dir));
-        stats_.shadow_ms = sw.elapsed_ms() + stats_.shadow_cache_ms;
+        stats_.shadow_ms = sw.elapsed_ms();
     }
 
     sw.reset();
@@ -326,20 +322,13 @@ void Pipeline::transform(std::span<const MeshInstance> instances, std::span<cons
     }
 }
 
-// Triangles per setup chunk: enough chunks to load-balance (several per thread), few enough that
-// per-tile bin walking stays cheap.
-u32 Pipeline::triangle_grain(u32 triangles) const {
-    const u32 jobs = jobs_.thread_count() * 8;
-    return std::max(kMinTriangleGrain, (triangles + jobs - 1) / jobs);
-}
-
 void Pipeline::setup_and_bin(const Viewport& vp, u32 tiles_x, u32 tiles) {
     const u32 triangles = stats_.triangles_in;
     // Chunks also stay within the visibility-id encoding limits: no more setups per chunk than a
     // local id holds (large scenes on few threads get more chunks than usual), and no more chunks
     // than a chunk id holds.
     const u32 max_grain = ((1u << kTriIdLocalBits) - 1) / kMaxClippedTriangles;
-    const u32 grain = std::max(std::min(triangle_grain(triangles), max_grain),
+    const u32 grain = std::max(std::min(triangle_grain(triangles, jobs_.thread_count()), max_grain),
                                (triangles + kTriIdMaxChunks - 1) / kTriIdMaxChunks);
     TW_CHECK(u64(grain) * kMaxClippedTriangles < (1u << kTriIdLocalBits));
     chunks_ = JobSystem::chunk_count(triangles, grain);
@@ -512,7 +501,7 @@ void Pipeline::fit_shadow_cascades(const ShadowSettings& ss, Vec3 key_dir, const
             const i32 tx0 = i32(std::floor((gx - 0.5f * float(res)) / float(kTileSize) + 0.5f));
             const i32 ty0 = i32(std::floor((gy - 0.5f * float(res)) / float(kTileSize) + 0.5f));
             const i32 ox = tx0 * i32(kTileSize) + i32(res / 2), oy = ty0 * i32(kTileSize) + i32(res / 2);
-            windows_[i] = {tx0, ty0, texel, inv_t};
+            windows_[i] = {tx0, ty0, texel};
             c.cx = float(ox) * texel;
             c.cy = -float(oy) * texel;
             c.inv_half_extent = 1.0f / (0.5f * float(res) * texel);
@@ -538,12 +527,14 @@ void Pipeline::fit_shadow_cascades(const ShadowSettings& ss, Vec3 key_dir, const
         near = far;
     }
     sf.cascades = ss.cascades;
-    if (caching_) {
-        Stopwatch sw;
-        stats_.shadow_cache_tiles = cache_.update(ss.cascades, res, windows_, cache_d_far, cache_inv_range,
-                                                  ss.far_from, ss.cache_prefetch);
-        stats_.shadow_cache_ms = sw.elapsed_ms();
-    }
+}
+
+// Renders the static casters into the cache tiles the cascade windows now need. Cached cascades
+// share one depth range (fit_shadow_cascades).
+void Pipeline::update_shadow_cache(const ShadowSettings& ss) {
+    const ShadowCascade& c0 = shadow_.cascade[0];
+    stats_.shadow_cache_tiles = cache_.update(shadow_.cascades, shadow_.resolution, windows_, c0.d_far,
+                                              c0.inv_range, ss.far_from, ss.cache_prefetch);
 }
 
 void Pipeline::layout_shadow_maps(const ShadowSettings& ss, const Lighting& lighting) {
@@ -606,7 +597,7 @@ void Pipeline::shadow_setup_and_bin(const Lighting& lighting) {
     const u32 cascades = shadow_.cascades;
     const u32 points = point_slots_;
 
-    const u32 grain = triangle_grain(triangles);
+    const u32 grain = triangle_grain(triangles, jobs_.thread_count());
     shadow_chunks_ = JobSystem::chunk_count(triangles, grain);
     if (shadow_setups_.size() < shadow_chunks_) shadow_setups_.resize(shadow_chunks_);
     if (shadow_bins_.size() < usize(shadow_chunks_) * tiles)
@@ -624,19 +615,16 @@ void Pipeline::shadow_setup_and_bin(const Lighting& lighting) {
 
     // Map-space parameters per cascade, as locals (read for every triangle).
     float cx[kMaxShadowCascades], cy[kMaxShadowCascades], half[kMaxShadowCascades];
-    float inv_half[kMaxShadowCascades], d_far[kMaxShadowCascades], inv_range[kMaxShadowCascades];
+    float d_far[kMaxShadowCascades], inv_range[kMaxShadowCascades];
     float ms[kMaxShadowCascades], mox[kMaxShadowCascades], moy[kMaxShadowCascades], mk[kMaxShadowCascades];
     for (u32 c = 0; c < cascades; ++c) {
         ms[c] = cascade_map_[c].s;
         mox[c] = cascade_map_[c].ox;
         moy[c] = cascade_map_[c].oy;
         mk[c] = cascade_map_[c].k;
-    }
-    for (u32 c = 0; c < cascades; ++c) {
         const ShadowCascade& sc = shadow_.cascade[c];
         cx[c] = sc.cx;
         cy[c] = sc.cy;
-        inv_half[c] = sc.inv_half_extent;
         half[c] = 1.0f / sc.inv_half_extent;
         d_far[c] = sc.d_far;
         inv_range[c] = sc.inv_range;

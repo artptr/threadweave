@@ -433,6 +433,11 @@ struct BloomView {
 void compose_rows(const float* const hdr[3], const BloomView& bloom, u32* color, u32 stride, u32 width,
                   u32 y0, u32 y1, const ColorGrade* grade = nullptr, const u8* lut = nullptr);
 
+// Rec. 709 luminance of linear colour.
+TW_FORCEINLINE float luminance(float r, float g, float b) {
+    return 0.2126f * r + 0.7152f * g + 0.0722f * b;
+}
+
 // The sRGB table (kGradedLutSize entries over linear [0, 1]) with ColorGrade::contrast applied.
 inline constexpr u32 kGradedLutSize = 4096;
 void graded_srgb_lut(float contrast, u8* out);

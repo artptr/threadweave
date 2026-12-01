@@ -29,7 +29,7 @@ public:
     // Where cascade c's window lies: its first tile in global tile coordinates, and the texel grid.
     struct Window {
         i32 tx0 = 0, ty0 = 0;
-        float texel = 0.0f, inv_texel = 0.0f;
+        float texel = 0.0f;
     };
 
     explicit ShadowCache(JobSystem& jobs) : jobs_(jobs) {}
@@ -91,7 +91,6 @@ private:
         u32 first_vertex, first_triangle, end_triangle;
     };
     std::vector<Range> ranges_;
-    std::vector<u32> candidates_;
     AlignedArray<float> lx_, ly_, ld_;
     std::vector<AlignedArray<DepthSetup>> setups_; // [chunk]
     std::vector<std::vector<u32>> bins_;           // [chunk * tiles + tile]
