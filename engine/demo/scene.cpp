@@ -1,6 +1,7 @@
 #include "demo/scene.hpp"
 
 #include "demo/castle_scene.hpp"
+#include "demo/coast_scene.hpp"
 #include "demo/demo_scene.hpp"
 #include "demo/forest_scene.hpp"
 #include "demo/jungle_scene.hpp"
@@ -16,6 +17,7 @@ std::unique_ptr<Scene> make_scene(std::string_view name) {
     if (name == "castle") return std::make_unique<CastleScene>();
     if (name == "tree") return std::make_unique<TreeScene>();
     if (name == "forest") return std::make_unique<ForestScene>();
+    if (name == "coast") return std::make_unique<CoastScene>();
     return nullptr;
 }
 

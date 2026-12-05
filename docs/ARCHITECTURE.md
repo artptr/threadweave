@@ -30,7 +30,14 @@
    Produces clip-space position, world position and world normal, and, when sun shadows are on,
    light-space position (two coordinates across the shadow map, one along the light). Shadow
    proxies (`MeshInstance::shadow_mesh`) are transformed after all instances, only when some
-   shadow map is rendered; the main view never draws them.
+   shadow map is rendered; the main view never draws them. Instances flagged
+   `MeshInstance::sea_surface` keep each vertex's world x, z and take the height of
+   `Lighting::sea` there (`sea_height`, see 5), in the same parallel pass; instances with a
+   `MeshInstance::height_field` (`render/heightfield.*`) take the field's height and slope there:
+   nested grids, finest first, sampled bilinearly with central-difference slopes one cell apart,
+   blending into coarser grids as the vertex spacing at the vertex's distance (`height_spacing`)
+   outgrows a grid's cells and near a grid's border, like mip levels. A fine mesh can so follow
+   the camera over ground sampled once (`coast` flies its polar grids along the beach).
 
 S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shadow_setup_and_bin`,
    `shadow_raster`), when `Lighting::shadow` enables sun cascades or some `PointLight` has
@@ -282,7 +289,10 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      the opaque surfaces.
    - **Shade** (`resolve_transparent_pixel`): a pixel with fragments shades its opaque samples
      once per distinct triangle (as an edge pixel would) and every fragment once at the centroid of
-     the samples it covers. A fragment returns emitted light E and a per-channel transmittance T
+     the samples it covers. With `merge_edges` materials, an opaque group that continues an
+     earlier group's surface takes its colour, and so does a fragment that continues an earlier
+     fragment's surface over other samples (adjacent triangles of one water sheet are one layer);
+     pixels without such materials shade exactly as before. A fragment returns emitted light E and a per-channel transmittance T
      (`(1 − opacity)` for `kAlpha`, 1 for `kAdditive`, `(1 − fresnel) · tint · (1 − haze)` for
      glass). Each sample is composited back to front in linear HDR, `c = E' + T · c`, tonemapped and
      averaged with the others; samples that see the same surface through the same fragments
@@ -416,6 +426,103 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      contrast changes), free per pixel. A frame with a grade that is not neutral turns the
      full-precision planes on, like bloom; a neutral grade takes the old path.
 
+5. **Sea** (`render/sea.*`, `Lighting::sea`, `ShadingModel::kSea`, `kCoast`; scene `coast`).
+   A sea is a height field over x, z that animates with time, evaluated analytically wherever it
+   is needed: per vertex by the transform (geometry), per pixel by the water's shading (normals,
+   foam) and by every opaque point under it (depth, caustics). All of it is pure float math of
+   (x, z, t): deterministic, no textures, no state between frames.
+   - **Waves.** Wind chop (up to 8 sines) displaces the geometry and fades in water shallower than
+     `chop_depth`; ripples (up to 16, too small for the mesh) only shape normals and caustics, their
+     wavefronts bent by a shared noise field (`SeaWave::warp`) so they never add up to a lattice.
+     Waves shorter than ~3 footprints fade out and their slope variance is kept: the vertex pass
+     uses the mesh spacing at the vertex's distance, shading the pixel's footprint (stretched at
+     grazing angles). Both wave sets live in padded SoA lanes (`SeaWaveLanes`), so each per-wave
+     loop is fixed-trip and vectorizes (`fast_sincos`: quadrant reduction and polynomials,
+     branch-free), and the lanes are summed in a fixed halving order (`lane_sum`).
+   - **Shore field** (`SurfField`, built by the scene): grids, optionally turned to follow the
+     coast, nested finest first, holding per node the ground height, the phase of the surf's wave
+     train and its wave vector (the scene integrates the shallow-water wavenumber across the shore
+     and keeps the along-shore one, Snell's law, so crests turn towards the beach), and the phase
+     the train has where it reaches the shoreline. Off every field the sea is `open_depth` deep.
+   - **Surf.** Each wave of the train has its own height (hashed from its cycle number) and a
+     slowly varying along-shore factor. Heights shoal by Green's law and saturate at
+     `breaker_index` times the depth (a smooth min); the profile is two raised-cosine halves,
+     squared, whose crest moves from mid-cycle towards the front as the wave nears breaking (a
+     steep face). The mean wave's mean is subtracted, so all waves share a trough and the surface
+     stays continuous from wave to wave. Whitewater covers the upper face of breaking waves and
+     lingers behind their crests, clearing with `foam_decay`; the foam pattern rides the orbital
+     motion. Breaking is the only place foam is made: the swash carries it, it is never made
+     again on the beach. A second, smaller train (`swell2_height`, faster by `swell2_ratio`; its
+     phase is the main one's times that, nearly exact in shallow water) shoals into ridges that
+     roll in between the breakers and fade at the waterline. The scene integrates the phase with
+     the bore celerity √(g (h + H)), so a broken wave does not stall in the last centimetres of
+     depth and reaches the shore when its swash starts.
+   - **Plunging breakers** (`sea_breaker_lips`): the height field cannot overturn, so the lip is
+     a mesh of its own, rebuilt each frame by the scene (`update`) from rays across the surf
+     zone. On each ray the crests are found where the phase passes a crest (the cycle minus the
+     crest's place in it crosses an integer); the one breaking hardest gets a profile: thrown
+     forward off the crest past the wave's face, then curling over a radius of half the wave's
+     height until it lands, hooked, at the trough in front of the face (a barrel). It grows as the
+     breaking ratio passes 1, then shortens to nothing and whitens as the wave collapses into a
+     bore; rays without one shrink to a point, so lips taper and peel along oblique crests.
+     Normals come from the grid of profiles; their length above 1 carries the whitewater cover,
+     which `kSea`'s lip shading (`param[0]`) reads: two-sided, a sheet of water `param[1]` thick
+     that mirrors the sky, transmits tinted light and glows turquoise with the sunlight scattered
+     inside it, strongest against the sun.
+   - **Turbulence.** Where waves have broken (surf zone, swash), `SeaSurface::turbulence`: the
+     surface boils (a drifting noise gradient on the normal), foam is looked up through `swirl`,
+     a point traced back through a divergence-free flow (the curl of two drifting noise layers)
+     by `eddies` metres per second of the foam's age after it has settled (never the fresh
+     whitewater on a face or the swash's leading line), so it winds into lazy eddies; and the
+     water carries stirred-up sand (`sediment`: extra scattering, pale, and absorption).
+   - **Swash.** The bore runs on up the beach as one front: it leaves the shoreline the moment
+     the wave's cycle starts there (its face arrives first; `swash_phase`, the same timing for
+     every point it covers), at the bore's own speed √(g H) up the local slope, and climbs like a
+     thrown ball to `runup` times the wave's breaking height (at most `uprush` of the period),
+     then drains back `backwash` times as slowly. Behind the front the water is a nearly level
+     lens: its surface falls by only (1 − `sheet`) of the ground's fall, deep at the shore (the
+     bore's own water) and thin at the edge, dipping under the sea's surface seaward of the
+     shoreline. Beyond the front it runs on below the ground at a steep angle to it, so a mesh
+     puts the waterline cleanly where it crosses the sand and nothing rises out of the sand as the
+     front comes. It is capped at the sea's highest reach (a coarse mesh running from the sea
+     onto a steep hill stays under it) and joined to the sea's surface over a centimetre, ripples
+     riding on both. It carries the bore's foam (a line at the front, lace behind it, still
+     clearing), its pattern moved up and down the slope with the front. Sand the last two
+     swashes covered shines until it drains; below the mean run-up it stays soaked
+     (`SeaSurface::wet`, `shine`).
+   - **Water surface** (`kSea`, transparent, `merge_edges`): the filtered normal; the sky mirrored
+     by a normal leaned towards the eye by the filtered slope deviation (the facets a rough sea
+     shows lean towards the viewer, so the far sea stays darker than the sky at the horizon); a
+     Beckmann sun glint whose width holds that variance (sparkles near the eye, a glitter path far
+     off); light through thin crests; foam as a lace of bubbles (cellular F2 − F1 at three sizes
+     over a warped lattice) whose holes close as coverage grows, translucent when thin. It
+     transmits `1 − fresnel` of what lies under it. Over water deeper than `see_depth` it turns
+     opaque with the light an endless column scatters up (`sea_deep_colour`): grazing rays far
+     out would never reach a seabed, and none is needed there.
+   - **Under the surface** (`sea_underwater`, in `shade_point`, for any opaque material whose
+     point lies below `level + max_rise`): the surface above (without chop) gives a first depth;
+     the view ray is refracted (Snell) to where it leaves the water, where the full surface
+     (ripples included) sets the depth and the slope that bends the view: `kCoast` looks its
+     patterns up there (`SeaAt::ox, oz`), so sand ripples and caustics swim with the surface. The
+     key light reaching the point is attenuated per channel along its refracted path
+     (Beer–Lambert, absorption + scattering), times the surface's fresnel and the caustics;
+     diffuse daylight along a mean cosine; the view along its refracted path; and single
+     scattering of sun and sky light into the view, integrated in closed form for light that
+     decays with depth (the transmittances share their exponentials).
+   - **Caustics** (`sea_caustics`): sunlight entering a surface of slope g at depth D lands
+     (1 − 1/ior) D g away (small slopes), so the seabed's irradiance is 1 / |det(I + κ H)| with H
+     the surface's Hessian and κ = (1 − 1/ior) D. One fixed-point step finds the entry point; the
+     determinant is softened for the sun's size and the depth; ripples only (the chop's curvature
+     is two orders of magnitude smaller). The mean of that over a patch depends on depth (past the
+     focus one entry point stands for several), so `sea_finish` measures it per 0.25 m of depth
+     and the factor is normalized by it: light is moved around, not added (tested). It fades out
+     with depth and footprint. `caustic_scale` S casts the net of the ripples scaled up by S (a
+     surface scaled by S casts at depth S d the caustics of the original at d, scaled): a coarser
+     net than the ripples' own.
+   - **Coast ground** (`kCoast`): dry sand with grain, specks and trodden relief; wet sand darker
+     and, while a film drains, mirroring the sky; sand ripple marks and a meandering seagrass bank
+     under water; scrub and rock on the hills.
+
 ## Threading model
 
 `JobSystem` is a fork-join pool: N-1 workers + the calling thread. `parallel_for` publishes a batch
@@ -452,6 +559,8 @@ and the caller blocks until all workers have left the batch. It is deliberately 
   that exist only in frames with textured instances. Textures are built at construction: about
   4/3 × 7 bytes per texel with normals (forest: a 1024×512 shoot atlas and five 512×512 tree
   atlases, ~12 MiB).
+- Sea shore fields: five float planes per node (`coast`: a 0.4 m and a 2.5 m grid, ~0.55 M nodes
+  each, ~21 MiB), built at construction.
 - Per-frame buffers (`AlignedArray`, cleared `std::vector`s) keep their capacity: no allocation in
   steady state.
 

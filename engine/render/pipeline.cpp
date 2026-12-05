@@ -3,6 +3,7 @@
 #include "core/assert.hpp"
 #include "core/timer.hpp"
 #include "jobs/job_system.hpp"
+#include "render/sea.hpp"
 #include "render/shafts.hpp"
 
 #include <algorithm>
@@ -43,6 +44,67 @@ void transform_range(const Mat4& mvp, const Mat4& model, const Mesh& m, u32 begi
         nx[o] = M.m[0][0] * a + M.m[1][0] * b + M.m[2][0] * c;
         ny[o] = M.m[0][1] * a + M.m[1][1] * b + M.m[2][1] * c;
         nz[o] = M.m[0][2] * a + M.m[1][2] * b + M.m[2][2] * c;
+    }
+}
+
+// transform_range for a sea surface: each vertex keeps its world x, z and is put at the sea's
+// height there (sea_height, leaving out waves shorter than the mesh resolves at its distance from
+// the eye); its normal is up (kSea shades with the sea's own normals).
+void transform_sea_range(const Mat4& view_proj, const Mat4& model, const Mesh& m, u32 begin, u32 end,
+                         u32 out_base, const SeaModel& sea, float time, Vec3 eye, float* TW_RESTRICT cx,
+                         float* TW_RESTRICT cy, float* TW_RESTRICT cz, float* TW_RESTRICT cw,
+                         float* TW_RESTRICT wx, float* TW_RESTRICT wy, float* TW_RESTRICT wz,
+                         float* TW_RESTRICT nx, float* TW_RESTRICT ny, float* TW_RESTRICT nz) {
+    const Mat4 P = view_proj, M = model;
+    for (u32 i = begin; i < end; ++i) {
+        const float px = m.px[i], py = m.py[i], pz = m.pz[i];
+        const float x = M.m[0][0] * px + M.m[1][0] * py + M.m[2][0] * pz + M.m[3][0];
+        const float z = M.m[0][2] * px + M.m[1][2] * py + M.m[2][2] * pz + M.m[3][2];
+        const float dx = x - eye.x, dy = sea.level - eye.y, dz = z - eye.z;
+        const float footprint = std::sqrt(dx * dx + dy * dy + dz * dz) * sea.mesh_spacing;
+        const float y = sea_height(sea, x, z, time, footprint);
+        const u32 o = out_base + i;
+        cx[o] = P.m[0][0] * x + P.m[1][0] * y + P.m[2][0] * z + P.m[3][0];
+        cy[o] = P.m[0][1] * x + P.m[1][1] * y + P.m[2][1] * z + P.m[3][1];
+        cz[o] = P.m[0][2] * x + P.m[1][2] * y + P.m[2][2] * z + P.m[3][2];
+        cw[o] = P.m[0][3] * x + P.m[1][3] * y + P.m[2][3] * z + P.m[3][3];
+        wx[o] = x;
+        wy[o] = y;
+        wz[o] = z;
+        nx[o] = 0.0f;
+        ny[o] = 1.0f;
+        nz[o] = 0.0f;
+    }
+}
+
+// transform_range for ground that moves (MeshInstance::height_field): each vertex keeps its
+// world x, z and takes the field's height and slope there.
+void transform_ground_range(const Mat4& view_proj, const Mat4& model, const Mesh& m, u32 begin, u32 end,
+                            u32 out_base, const HeightField& hf, float spacing, Vec3 eye,
+                            float* TW_RESTRICT cx, float* TW_RESTRICT cy, float* TW_RESTRICT cz,
+                            float* TW_RESTRICT cw, float* TW_RESTRICT wx, float* TW_RESTRICT wy,
+                            float* TW_RESTRICT wz, float* TW_RESTRICT nx, float* TW_RESTRICT ny,
+                            float* TW_RESTRICT nz) {
+    const Mat4 P = view_proj, M = model;
+    for (u32 i = begin; i < end; ++i) {
+        const float px = m.px[i], py = m.py[i], pz = m.pz[i];
+        const float x = M.m[0][0] * px + M.m[1][0] * py + M.m[2][0] * pz + M.m[3][0];
+        const float z = M.m[0][2] * px + M.m[1][2] * py + M.m[2][2] * pz + M.m[3][2];
+        const float dx = x - eye.x, dz = z - eye.z;
+        float gx, gz;
+        const float y = hf.sample(x, z, std::sqrt(dx * dx + dz * dz) * spacing, gx, gz);
+        const u32 o = out_base + i;
+        cx[o] = P.m[0][0] * x + P.m[1][0] * y + P.m[2][0] * z + P.m[3][0];
+        cy[o] = P.m[0][1] * x + P.m[1][1] * y + P.m[2][1] * z + P.m[3][1];
+        cz[o] = P.m[0][2] * x + P.m[1][2] * y + P.m[2][2] * z + P.m[3][2];
+        cw[o] = P.m[0][3] * x + P.m[1][3] * y + P.m[2][3] * z + P.m[3][3];
+        wx[o] = x;
+        wy[o] = y;
+        wz[o] = z;
+        const float inv = 1.0f / std::sqrt(gx * gx + 1.0f + gz * gz);
+        nx[o] = -gx * inv;
+        ny[o] = inv;
+        nz[o] = -gz * inv;
     }
 }
 
@@ -164,7 +226,8 @@ void Pipeline::render(std::span<const MeshInstance> instances, const Camera& cam
         TW_CHECK(!m.cutout || (m.texture >= 0 && !is_transparent(m)));
     }
     Stopwatch sw;
-    transform(instances, materials, view_proj, ss.transmit && shadow_.cascades > 0);
+    transform(instances, materials, view_proj, ss.transmit && shadow_.cascades > 0, lighting,
+              camera.position);
     stats_.transform_ms = sw.elapsed_ms();
 
     if (shadows) {
@@ -224,7 +287,7 @@ void Pipeline::capture(std::span<const MeshInstance> instances, const Camera& ca
 }
 
 void Pipeline::transform(std::span<const MeshInstance> instances, std::span<const MaterialDesc> materials,
-                         const Mat4& view_proj, bool transmit) {
+                         const Mat4& view_proj, bool transmit, const Lighting& lighting, Vec3 eye) {
     const bool light_space = shadow_.cascades > 0;
     ranges_.clear();
     any_transparent_ = false;
@@ -255,6 +318,9 @@ void Pipeline::transform(std::span<const MeshInstance> instances, std::span<cons
         any_cutout_ |= m.cutout && inst.mesh->triangle_count() > 0;
         add_range(inst.mesh, i, inst.casts_shadow && !inst.shadow_mesh && !transparent, transparent,
                   !m.two_sided, transmits, m.texture >= 0);
+        TW_CHECK(!inst.sea_surface || lighting.sea != nullptr);
+        ranges_.back().sea = inst.sea_surface;
+        ranges_.back().ground = inst.height_field;
     }
     stats_.triangles_in = triangles; // the main view draws only these; proxies follow
     if (shadow_tiles_ > 0)
@@ -299,9 +365,21 @@ void Pipeline::transform(std::span<const MeshInstance> instances, std::span<cons
                 TransformSegment& seg = segments_[si];
                 const InstanceRange& range = ranges_[seg.range];
                 const u32 base = range.first_vertex;
-                transform_range(range_mvp_[seg.range], instances[range.instance].model, *range.mesh,
-                                seg.begin, seg.end, base, cx_.data(), cy_.data(), cz_.data(), cw_.data(),
-                                wx_.data(), wy_.data(), wz_.data(), nx_.data(), ny_.data(), nz_.data());
+                if (range.ground)
+                    transform_ground_range(view_proj, instances[range.instance].model, *range.mesh, seg.begin,
+                                           seg.end, base, *range.ground,
+                                           instances[range.instance].height_spacing, eye, cx_.data(),
+                                           cy_.data(), cz_.data(), cw_.data(), wx_.data(), wy_.data(),
+                                           wz_.data(), nx_.data(), ny_.data(), nz_.data());
+                else if (range.sea)
+                    transform_sea_range(view_proj, instances[range.instance].model, *range.mesh, seg.begin,
+                                        seg.end, base, *lighting.sea, lighting.time, eye, cx_.data(),
+                                        cy_.data(), cz_.data(), cw_.data(), wx_.data(), wy_.data(),
+                                        wz_.data(), nx_.data(), ny_.data(), nz_.data());
+                else
+                    transform_range(range_mvp_[seg.range], instances[range.instance].model, *range.mesh,
+                                    seg.begin, seg.end, base, cx_.data(), cy_.data(), cz_.data(), cw_.data(),
+                                    wx_.data(), wy_.data(), wz_.data(), nx_.data(), ny_.data(), nz_.data());
                 if (seg.range < main_ranges)
                     seg.outcodes = vertex_outcodes(base + seg.begin, base + seg.end, cx_.data(), cy_.data(),
                                                    cz_.data(), cw_.data(), outcode_.data());

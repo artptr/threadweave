@@ -1166,3 +1166,122 @@ hash as before. `tw_bench --scene forest --threads 1,8,10 --frames 60` (+20 warm
 Two more 8-thread pairs: 71.51 → 66.69 and 72.57 → 68.64 ms (xform 7.97 → 4.39, 8.08 → 4.53).
 The frame time is noisy on this machine (the previous build measured 65.69 ms at 8 threads an hour
 earlier); xform is the steady part of the gain, ~3.6 ms per frame at 8 threads.
+
+### 2026-12-05 — `coast`: the sea (waves, surf, swash, caustics, underwater light)
+
+New scene and engine module (`render/sea.*`, ARCHITECTURE.md 5). Other scenes are unchanged:
+`sanctuary, knot, jungle, castle, tree, forest` hash as before (one frame at t = 7 s, 640×360);
+the new merging in transparent pixels acts only on `merge_edges` materials there, which no other
+scene has. `tw_bench --scene coast --frames 40 --warmup 5`, 1280×720, 4x MSAA, `headless`,
+while it was optimized:
+
+| step | threads | frame ms | raster+shade | rast cpu | shade cpu | shade/px |
+|------|--------:|---------:|-------------:|---------:|----------:|---------:|
+| first working version | 1 | 732.27 | 714.04 | 34.09 | 679.93 | 2.096 |
+|  | 8 | 98.30 | 94.83 | 36.65 | 720.34 | 2.096 |
+| `merge_edges` on ground and sea, also in transparent pixels; caustics from ripples only; first depth estimate without chop | 1 | 477.20 | 458.90 | 34.13 | 424.75 | 1.448 |
+|  | 8 | 64.92 | 61.43 | 36.74 | 453.39 | 1.448 |
+| wave loops in SoA lanes (vectorized, fixed-order sums), shared exponentials under water, one `pow` for the run-up | 1 | 400.20 | 382.11 | 34.14 | 347.95 | 1.448 |
+|  | 8 | 54.74 | 51.23 | 36.97 | 371.61 | 1.448 |
+
+Per call (scratch micro-benchmark, one thread): `sea_underwater` 518 → 325 ns, `sea_surface`
+with ripples 200 → 124 ns, `sea_caustics` 201 → 98 ns, `sea_height` 78 → 55 ns. The polar grids
+make most water pixels MSAA edge pixels; without merging, such a pixel shaded every water and
+every seabed triangle in it (2.1 evaluations per pixel).
+
+Final, `tw_bench --scene coast --threads 1,8,10 --frames 60 --warmup 20`:
+
+| threads | frame ms | xform | setup | raster+shade | post | rast cpu | shade cpu | shade/px | fps  |
+|--------:|---------:|------:|------:|-------------:|-----:|---------:|----------:|---------:|-----:|
+| 1       | 385.56   | 6.46  | 7.92  | 367.68       | 3.50 | 33.67    | 333.99    | 1.427    | 2.6  |
+| 8       | 52.71    | 1.15  | 1.20  | 49.21        | 1.14 | 36.43    | 355.63    | 1.427    | 19.0 |
+| 10      | 50.64    | 1.12  | 1.16  | 46.91        | 1.45 | 43.95    | 416.90    | 1.427    | 19.7 |
+
+444k triangles submitted (ground and sea polar grids around the camera, ~156k after culling);
+the sea's vertex displacement is part of xform (1.1 ms at 8 threads). Shading is ~90% of the
+frame: per water pixel the surface (ripples, foam lace), and under it the seabed's two surface
+evaluations and its caustics. No shadows or AO in this scene (open beach, high sun).
+
+### 2026-12-05 — `coast`: one foam event per wave, slower swell, near-shore waves, turbulence
+
+Fixes after review of the first version (foam appeared twice per wave, motion too quick, no
+waves near the shore):
+- The terrain's smooth maximum (beach with the headland) lifted the whole beach by 0.35 m far
+  from the hill, so the real shoreline sat ~4 m seaward of the one the surf phase was built for,
+  and each swash ran up ~2.5 s before its own bore arrived: two foam events per wave. Now a
+  polynomial smooth maximum, exact outside its band; the phase uses the bore celerity
+  √(g (h + H)); the swash carries the bore's foam instead of making its own. Tested
+  (`sea_swash_follows_its_bore`).
+- Swell period 5.5 → 8 s, backwash slower than the uprush, ripples at half their deep-water speed.
+- Chop rides in to the waterline, a second smaller train between the breakers, surf height
+  0.075 → 0.16 m; foam swirls, the broken water boils and carries sand.
+- The camera stands at the real waterline now, so the frame is mostly water over seabed (each
+  such pixel shades both): 1.427 → 1.744 shading evaluations per pixel.
+
+Other scenes unchanged (same hashes). `tw_bench --scene coast --threads 1,8,10 --frames 60
+--warmup 20`, before (previous entry) → after; the swirl and the coarse depth estimate under
+water are skipped where unused (8 threads: 96.93 ms without that, 89.10 with):
+
+| threads | frame ms        | raster+shade    | rast cpu      | shade cpu       | shade/px      |
+|--------:|----------------:|----------------:|--------------:|----------------:|--------------:|
+| 1       | 385.56 → 639.44 | 367.68 → 619.17 | 33.67 → 37.85 | 333.99 → 581.29 | 1.427 → 1.744 |
+| 8       | 52.71 → 89.10   | 49.21 → 85.03   | 36.43 → 41.97 | 355.63 → 633.39 | 1.427 → 1.744 |
+| 10      | 50.64 → 85.98   | 46.91 → 81.89   | 43.95 → 51.72 | 416.90 → 752.90 | 1.427 → 1.744 |
+
+Most of the increase is the frame: water over seabed costs about 2.5× a sand pixel (the surface
+with ripples and foam, and under it the exit surface, caustics and the light through the water).
+Sharing the surface evaluation between a water fragment and the seabed under it in the same
+pixel would win much of it back.
+
+### 2026-12-05 — `coast`: curling breakers, camera on the sand, fixes
+
+Review fixes: plunging breaker lips (a mesh rebuilt each frame from 284 rays, in the scene's
+`update`, ~1 ms on one thread, not in the timings below), eddies only in settled foam, the swash
+sheet capped and joined smoothly to the sea (a mesh running onto the headland's hills put sheet
+vertices just under the hillside and drew translucent wedges in the air; the seam at a fixed
+depth was the coarse depth estimate under water switching to still water, now removed), finer
+rings out to the headland (444k → 529k triangles submitted), a coarser caustic net
+(`caustic_scale` 2.2), bigger breakers, and the camera on the sand. Other scenes unchanged (same
+hashes). `tw_bench --scene coast --threads 1,8,10 --frames 60 --warmup 20`, before (previous
+entry) → after:
+
+| threads | frame ms        | xform       | setup       | raster+shade    | shade cpu       | shade/px      |
+|--------:|----------------:|------------:|------------:|----------------:|----------------:|--------------:|
+| 1       | 639.44 → 355.26 | 8.36 → 9.05 | 8.34 → 9.85 | 619.17 → 332.81 | 581.29 → 297.98 | 1.744 → 1.343 |
+| 8       | 89.10 → 47.92   | 1.51 → 1.46 | 1.33 → 1.45 | 85.03 → 43.89   | 633.39 → 312.34 | 1.744 → 1.343 |
+| 10      | 85.98 → 46.40   | 1.38 → 1.43 | 1.27 → 1.41 | 81.89 → 42.19   | 752.90 → 368.67 | 1.744 → 1.343 |
+
+The frame is cheaper because it holds less water (the camera stands on the beach: dry sand
+shades once, water over seabed twice); the extra triangles cost setup and transform ~1.5 ms
+single-threaded.
+
+### 2026-12-05 — `coast`: the swash is the bore running on (no pause, no second sheet)
+
+Review: when a breaker reached the shore its front stopped for about a second (the bore's
+height falls to zero at the waterline, and the swash only started once the wave's crest, not its
+face, reached it, climbing from a standstill), then a thin separate sheet grew up the sand,
+rising out of it where the sheet ran nearly parallel to the ground and the field's ground differed
+from the mesh's by millimetres. Now the front leaves the shoreline when the wave's face arrives,
+at the bore's speed, and the water behind it is a nearly level lens. Tested
+(`sea_swash_front_never_stalls`). Other scenes unchanged (same hashes).
+`tw_bench --scene coast --threads 1,8 --frames 60 --warmup 20`, before (previous entry) → after:
+1 thread 355.26 → 370.68 ms (shade cpu 297.98 → 312.61), 8 threads 47.92 → 50.82 ms
+(shade cpu 312.34 → 333.48); 1.343 → 1.354 shading evaluations per pixel: the swash now covers
+more of the frame for longer.
+
+### 2026-12-05 — `coast`: the camera flies along the shore
+
+The ground and sea polar grids now follow the camera (translated and turned each frame); the
+ground takes its heights in the transform from a `HeightField` (the shore fields' own ground grids,
+0.4 m and 2.5 m, plus a 25 m grid of everything) instead of heights baked into the mesh, and every
+triangle is kept (the old mesh dropped ground under deep water and sea over dry land, which
+depended on a fixed camera): 529k → 595k triangles submitted. Breaker-lip rays (≈400) are placed
+around the camera each frame. The coarse shore field now spans 6 km of coast. Other scenes
+unchanged (same hashes).
+
+`tw_bench --scene coast --threads 1,8 --frames 60 --warmup 20` (the bench's first second of the
+flight, over the shallows), previous entry → now: 1 thread 370.68 → 567.79 ms (xform 9.92 →
+18.30, shade cpu 312.61 → 498.43), 8 threads 50.82 → 76.95 ms (xform 1.61 → 2.83);
+1.354 → 1.612 shading evaluations per pixel. Most of it is the view: from a few metres up over
+the water most of the frame is water over seabed (two surfaces per pixel); the transform pays
+for the height-field lookups (four bilinear samples per vertex for the slope, per grid blended).

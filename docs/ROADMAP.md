@@ -63,6 +63,16 @@ presenters, tests (fill rule, clipping, determinism), benchmark, CI.
       `tree` (a procedurally grown oak: space colonization, pipe-model radii, ~68k individual
       leaves, limbs swaying in the wind; a meadow of instanced grass patches that thins with
       distance by shrinking tuft layers, and wind)
+- [x] `coast`: a Mediterranean beach after a photograph: the engine's sea (`render/sea.*`) with
+      wind chop and filtered ripples, a shoaling surf train that breaks on the beach, swash running
+      up and draining, foam lace, wet sand, caustics from the surface's Hessian, refraction of the
+      seabed's patterns, per-channel absorption and scattering along refracted rays
+- [ ] `coast` next: screen-space refraction of geometry under the water (rocks and the seabed's
+      silhouettes are drawn along straight rays), reflections of the headland (SSR on the colour
+      planes), spray thrown off the lips where they land (today they whiten and vanish), foam
+      that accumulates over frames instead of being a function of the wave's age, hill shadows;
+      cost: share the surface evaluation of a water fragment with the seabed under it (each water
+      pixel evaluates the surface twice, ~2.5x a sand pixel)
 - [ ] `tree` cost: rasterizing ~70k tiny leaf blades dominates (most cover a few pixels); a
       per-limb leaf LOD (fewer, larger blades with distance) and per-group culling would help.
       The grass adds ~40% (shading: thin blades make most meadow pixels MSAA edge pixels, ~1.78

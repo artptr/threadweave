@@ -1,4 +1,5 @@
 #include "demo/castle_scene.hpp"
+#include "demo/coast_scene.hpp"
 #include "demo/demo_scene.hpp"
 #include "demo/grass.hpp"
 #include "demo/jungle_scene.hpp"
@@ -115,6 +116,30 @@ TW_TEST(jungle_determinism_across_thread_counts) {
         }
     TW_EXPECT(colors.size() > 4000);
     TW_EXPECT(covered > a.width() * a.height() / 2);
+}
+
+TW_TEST(coast_determinism_across_thread_counts) {
+    // The sea: surface displaced in the transform, transparent water over the seabed with
+    // caustics and underwater light, surf and swash, merged same-surface fragments. 4x MSAA.
+    CoastScene scene;
+    for (const double t : {1.5, 3.4}) {
+        Framebuffer a(320, 180, kMaxSamples), b(320, 180, kMaxSamples), c(320, 180, kMaxSamples);
+        const u64 h1 = render_hash(1, t, a, scene);
+        const u64 h5 = render_hash(5, t, b, scene);
+        const u64 h8 = render_hash(8, t, c, scene);
+        TW_EXPECT(h1 == h5);
+        TW_EXPECT(h1 == h8);
+
+        std::unordered_set<u32> colors;
+        u32 covered = 0;
+        for (u32 y = 0; y < a.height(); ++y)
+            for (u32 x = 0; x < a.width(); ++x) {
+                colors.insert(a.color()[y * a.stride() + x]);
+                covered += a.visibility_at(x, y) != kNoTriangle;
+            }
+        TW_EXPECT(colors.size() > 3000);
+        TW_EXPECT(covered > a.width() * a.height() / 2);
+    }
 }
 
 TW_TEST(castle_determinism_across_thread_counts) {

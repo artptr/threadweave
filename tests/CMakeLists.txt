@@ -11,6 +11,7 @@ add_executable(tw_tests
     test_light_shafts.cpp
     test_bloom.cpp
     test_texture.cpp
+    test_sea.cpp
 )
 target_link_libraries(tw_tests PRIVATE tw::engine tw::warnings)
 

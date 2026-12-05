@@ -8,11 +8,14 @@ add_library(threadweave STATIC
     render/shadow_cache.cpp
     render/texture.cpp
     render/ssao.cpp
+    render/sea.cpp
+    render/heightfield.cpp
     render/shafts.cpp
     render/bloom.cpp
     render/pipeline.cpp
     render/image_io.cpp
     demo/castle_scene.cpp
+    demo/coast_scene.cpp
     demo/demo_scene.cpp
     demo/grass.cpp
     demo/jungle_scene.cpp

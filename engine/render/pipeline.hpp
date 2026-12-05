@@ -4,10 +4,11 @@
 #include "math/mat4.hpp"
 #include "render/bloom.hpp"
 #include "render/framebuffer.hpp"
+#include "render/heightfield.hpp"
 #include "render/mesh.hpp"
 #include "render/raster.hpp"
-#include "render/shadow_cache.hpp"
 #include "render/shading.hpp"
+#include "render/shadow_cache.hpp"
 #include "render/ssao.hpp"
 
 #include <array>
@@ -32,6 +33,15 @@ struct MeshInstance {
     // Static casters only (Pipeline::render's static_casters): a coarser stand-in cast in the
     // cascades from ShadowSettings::far_from on. nullptr: the same as nearer.
     const Mesh* shadow_mesh_far = nullptr;
+    // A sea surface: the transform puts each vertex at the height of Lighting::sea at its x, z
+    // (sea_height; the mesh's own y and normals are ignored). Needs Lighting::sea.
+    bool sea_surface = false;
+    // Ground that moves with the camera: the transform puts each vertex at the height of this
+    // field at its world x, z (the mesh's own y and normals are ignored), leaving out detail finer
+    // than the mesh resolves at its distance (HeightField::sample's footprint, the vertex's distance
+    // from the eye times `height_spacing`).
+    const HeightField* height_field = nullptr;
+    float height_spacing = 0.02f;
 };
 
 struct Camera {
@@ -121,13 +131,15 @@ private:
         bool cull;        // back faces are culled (not two-sided)
         bool transmits;   // a transparent caster of coloured sun shadows (ShadowSettings::transmit)
         bool textured;    // MaterialDesc::texture >= 0: setups get a CardSetup
+        bool sea = false; // MeshInstance::sea_surface: displaced to the sea's height
+        const HeightField* ground = nullptr; // MeshInstance::height_field
         // Main view: every vertex lies outside one and the same frustum plane, so every triangle
         // fails clip_and_setup's trivial reject. Setup skips the range (same result, no gathers).
         bool offscreen = false;
     };
 
     void transform(std::span<const MeshInstance> instances, std::span<const MaterialDesc> materials,
-                   const Mat4& view_proj, bool transmit);
+                   const Mat4& view_proj, bool transmit, const Lighting& lighting, Vec3 eye);
     void assign_fragment_slots(u32 tiles);
     FragmentTile fragment_tile(u32 slot);
     void fit_shadow_cascades(const ShadowSettings& settings, Vec3 key_dir, const Camera& camera, float aspect,

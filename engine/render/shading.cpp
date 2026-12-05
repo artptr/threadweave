@@ -4,6 +4,7 @@
 #include "math/hash.hpp"
 #include "render/bloom.hpp"
 #include "render/framebuffer.hpp"
+#include "render/sea.hpp"
 #include "render/shafts.hpp"
 #include "render/ssao.hpp"
 
@@ -1087,6 +1088,247 @@ TW_NOINLINE GlassShaded shade_glass(const MaterialDesc& m, const ShadeFrame& f, 
     return {lerp(pane, lead_c, lead), pane_t * (1.0f - lead)};
 }
 
+// What the sea does at an opaque point (Lighting::sea), for the materials that show it.
+struct SeaAt {
+    float depth = 0.0f;             // water above the point; > 0: under water
+    float ox = 0.0f, oz = 0.0f;     // refraction: patterns on the point show from (x + ox, z + oz)
+    float wet = 0.0f, shine = 0.0f; // beach: soaked sand, and a film of water draining from it
+};
+
+// World size of a pixel at distance `dist` from the eye.
+TW_FORCEINLINE float pixel_footprint(const ShadeFrame& f, float dist) {
+    return dist * 2.0f * f.tan_half_fovy / float(f.height);
+}
+
+// Mirror of the sky in a water surface of normal n seen from v, for reflections off the sea and
+// off wet sand (the reflected ray is kept above the horizon).
+TW_FORCEINLINE Vec3 sky_mirror(const ShadeFrame& f, Vec3 n, Vec3 v, Vec3 key_dir) {
+    Vec3 r = n * (2.0f * dot(n, v)) - v;
+    r.y = std::fabs(r.y);
+    return sky_color(f, normalize(r), key_dir);
+}
+
+// kCoast: sand from the dunes down to the seabed, seagrass meadows under water, scrub and rock
+// on the hills. Patterns are looked up where the water's refraction shows them (sea.ox, oz).
+TW_NOINLINE Shaded shade_coast(const MaterialDesc& m, const ShadeFrame& f, const Surface& s,
+                               const SeaAt& sea) {
+    const Vec3 n = s.n;
+    const Vec3 p{s.pos.x + sea.ox, s.pos.y, s.pos.z + sea.oz};
+    const float fp = pixel_footprint(f, s.dist);
+    const bool under = sea.depth > 0.0f;
+    const float tone = value_noise2(p.x * 0.045f, p.z * 0.045f);
+    const float tone2 = value_noise2(p.x * 0.43f + 7.0f, p.z * 0.43f);
+    const float gfade = 1.0f - smoothstep(0.003f, 0.015f, fp); // sand grain, near the eye only
+    float grain = 0.0f;
+    if (gfade > 0.0f) {
+        grain = (value_noise2(p.x * 70.0f, p.z * 70.0f) - 0.5f) * 0.6f +
+                (value_noise2(p.x * 23.0f, p.z * 23.0f) - 0.5f) * 0.4f;
+        // Specks: dark mineral grains and bits of shell.
+        const float sp = value_noise2(p.x * 160.0f, p.z * 160.0f);
+        grain += (smoothstep(0.86f, 0.93f, sp) * 0.9f - smoothstep(0.1f, 0.03f, sp) * 0.6f);
+        grain *= gfade;
+    }
+    const Vec3 sand = m.base * (0.84f + 0.2f * tone + 0.08f * tone2 + 0.16f * grain);
+    const float wet = under ? 1.0f : sea.wet;
+    Vec3 a = lerp(sand, sand * Vec3{0.6f, 0.56f, 0.5f}, wet);
+    Vec3 nn = n;
+    // Dry sand is trodden and wind-blown: dimples and soft ridges that tilt the normal near the
+    // eye; the swash smooths it.
+    const float relief =
+        (1.0f - wet) * (1.0f - smoothstep(0.004f, 0.02f, fp)) * smoothstep(0.85f, 0.95f, n.y);
+    if (!under && relief > 0.0f) {
+        float g1x, g1z, g2x, g2z;
+        value_noise2_grad(p.x * 2.6f, p.z * 2.6f, 41, g1x, g1z);
+        value_noise2_grad(p.x * 7.5f, p.z * 7.5f, 42, g2x, g2z);
+        const float bx = (g1x * 2.6f * 0.035f + g2x * 7.5f * 0.008f) * relief;
+        const float bz = (g1z * 2.6f * 0.035f + g2z * 7.5f * 0.008f) * relief;
+        nn = normalize(Vec3{n.x - bx, n.y, n.z - bz});
+    }
+    float spec_k = m.specular * (1.0f + 1.5f * wet);
+
+    if (under) {
+        // Ripple marks the waves leave in the sand: crests along angle param[3], ~11 cm apart and
+        // wandering, a little asymmetric; they tilt the normal and darker grains fill the troughs.
+        const float rfade = (1.0f - smoothstep(0.008f, 0.03f, fp)) * smoothstep(0.03f, 0.3f, sea.depth) *
+                            (1.0f - smoothstep(3.0f, 7.0f, sea.depth));
+        if (rfade > 0.0f) {
+            float sa, ca;
+            fast_sincos(m.param[3], sa, ca);
+            const float along = p.x * ca + p.z * sa, across = -p.x * sa + p.z * ca;
+            const float wander = value_noise2(along * 0.6f, across * 0.25f + 3.0f);
+            float sn, cs, s2, c2;
+            const float ph = across * (kTwoPi / 0.11f) + wander * 9.0f;
+            fast_sincos(ph, sn, cs);
+            fast_sincos(2.0f * ph, s2, c2);
+            const float sl = (0.13f * cs + 0.05f * c2) * rfade * (0.4f + 0.6f * tone2);
+            nn = normalize(Vec3{n.x + sl * sa, n.y, n.z - sl * ca});
+            a = a * (1.0f - 0.07f * rfade * (0.5f - 0.5f * sn));
+        }
+        // Seagrass meadows: dark, matted leaves in a meandering bank from depth param[0] about
+        // two metres down, broken into patches; clean sand again beyond it.
+        const float wander = 1.6f * (fbm2(p.x * 0.004f, p.z * 0.004f + 3.0f) - 0.5f);
+        const float d = sea.depth + wander;
+        const float deep = smoothstep(m.param[0] - 0.3f, m.param[0] + 0.4f, d) *
+                           (1.0f - smoothstep(m.param[0] + 1.6f, m.param[0] + 2.6f, d));
+        if (deep > 0.0f) {
+            const float patch = fbm2(p.x * 0.011f + 0.3f * tone, p.z * 0.02f - 0.2f * tone2);
+            const float thr = 1.0f - m.param[1];
+            const float cover = smoothstep(thr - 0.035f, thr + 0.035f, patch) * deep;
+            const float blades = 0.7f + 0.6f * value_noise2(p.x * 2.3f, p.z * 2.3f + 11.0f);
+            const Vec3 grass = Vec3{0.030f, 0.052f, 0.026f} * blades;
+            a = lerp(a, grass, cover);
+            spec_k *= 1.0f - cover;
+            nn = normalize(lerp(nn, n, cover));
+        }
+    }
+    // Hills: Mediterranean scrub in dark and lighter blotches, rock on the steep parts.
+    if (s.pos.y > m.param[2] - 2.0f) {
+        const float hill = smoothstep(m.param[2] - 1.0f, m.param[2] + 2.5f, s.pos.y + 4.0f * (tone - 0.5f));
+        const float rock = 1.0f - smoothstep(0.55f, 0.82f, n.y + 0.2f * (tone2 - 0.5f));
+        const float blot = fbm2(p.x * 0.05f, p.z * 0.05f);
+        const Vec3 scrub = m.rim_color * (0.55f + 0.9f * blot) * (0.85f + 0.3f * tone2);
+        const Vec3 stone = Vec3{0.40f, 0.35f, 0.29f} * (0.8f + 0.4f * tone2);
+        a = lerp(a, lerp(scrub, stone, rock), hill);
+        spec_k *= 1.0f - hill;
+    }
+
+    const float ndl = max0(dot(nn, s.key_dir));
+    const float sp = ndl > 0.0f ? pow64(max0(dot(nn, s.h))) : 0.0f;
+    Vec3 c = a * (s.ambient + s.key * ndl + s.fill) + s.key * (spec_k * sp);
+    if (!under && sea.shine > 0.0f) {
+        // A film of water on the sand mirrors the sky.
+        const float k = 1.0f - max0(dot(n, s.v));
+        const float fres = (0.02f + 0.98f * (k * k) * (k * k) * k) * sea.shine;
+        c = c * (1.0f - fres) + sky_mirror(f, n, s.v, s.key_dir) * fres + s.key * (sea.shine * 2.0f * s.spec);
+    }
+    return {c, a, nn, spec_k};
+}
+
+struct SeaShaded {
+    Vec3 c, transmit;
+};
+// kSea: the surface of Lighting::sea at s.pos (see ShadingModel::kSea).
+TW_NOINLINE SeaShaded shade_lip(const MaterialDesc& m, const ShadeFrame& f, const Surface& s, float foam);
+
+TW_NOINLINE SeaShaded shade_sea(const MaterialDesc& m, const ShadeFrame& f, const Surface& s,
+                                float lip_foam) {
+    if (m.param[0] > 0.0f) return shade_lip(m, f, s, lip_foam);
+    const SeaModel& sea = *f.lighting.sea;
+    const Vec3 v = s.v;
+    // Seen at a grazing angle a pixel spans far more water along the view: filter for that.
+    const float fp = pixel_footprint(f, s.dist);
+    const float fpe = fp / std::sqrt(std::max(std::fabs(v.y), 0.02f));
+    const SeaSurface w = sea_surface(sea, s.pos.x, s.pos.z, f.lighting.time, fpe, true,
+                                     std::numeric_limits<float>::quiet_NaN());
+    Vec3 n = normalize(Vec3{-w.gx, 1.0f, -w.gz});
+    float ndv = dot(n, v);
+    if (ndv < 0.05f) { // a filtered wave face turned from the eye: bend it back
+        n = normalize(n + v * (0.05f - ndv));
+        ndv = dot(n, v);
+    }
+    // Mirror of the sky. Where waves are filtered away, the facets the eye sees lean towards it
+    // (it sees more of the faces turned to it): they reflect higher, deeper sky with less
+    // fresnel, so the far sea stays darker than the sky above the horizon.
+    Vec3 nr = n;
+    const float hv2 = v.x * v.x + v.z * v.z;
+    if (hv2 > 1e-8f) {
+        const float lean = std::sqrt(w.variance) * 1.2f / std::sqrt(hv2);
+        nr = normalize(n + Vec3{v.x * lean, 0.0f, v.z * lean});
+    }
+    const float ndr = max0(dot(nr, v));
+    const float k = 1.0f - ndr;
+    const float fres = 0.02f + 0.98f * (k * k) * (k * k) * k;
+    const Vec3 env = sky_mirror(f, nr, v, s.key_dir);
+
+    // Sun glint: Beckmann lobe whose width holds the slope variance of the ripples filtered away
+    // (a glittering path far off, single sparkles near the eye), plus the sun's own size.
+    Vec3 glint{};
+    const float ndl = dot(n, s.key_dir);
+    if (ndl > 0.0f) {
+        const Vec3 h = normalize(s.key_dir + v);
+        const float ndh = dot(n, h);
+        if (ndh > 0.0f) {
+            const float m2 = 2.0f * w.variance + 0.0008f;
+            const float c2 = ndh * ndh;
+            const float d = std::exp(-(1.0f - c2) / (c2 * m2)) / (kPi * m2 * c2 * c2);
+            const float kh = 1.0f - max0(dot(h, v));
+            const float fh = 0.02f + 0.98f * (kh * kh) * (kh * kh) * kh;
+            glint = s.key * std::min(fh * d * kPi / (4.0f * ndv), 60.0f);
+        }
+    }
+    // Light through thin crests: sunlight scattered inside the raised water, tinted by it.
+    const Vec3 ext = sea.absorption + sea.scattering;
+    const Vec3 water_tint{sea.scattering.x / ext.x, sea.scattering.y / ext.y, sea.scattering.z / ext.z};
+    const float through = 0.35f + 0.65f * max0(-dot(v, s.key_dir));
+    const Vec3 sss = s.key * water_tint * (w.crest * 0.6f * through);
+
+    Vec3 c = env * fres + glint * m.specular + sss * (1.0f - fres);
+    float tr = 1.0f - fres;
+    // Water too deep to show its bottom is opaque: the light its column scatters up.
+    const float abyss = smoothstep(0.6f * sea.see_depth, sea.see_depth, w.depth);
+    if (abyss > 0.0f) {
+        const Lighting& L = f.lighting;
+        const Vec3 sky = (L.sky_zenith * 0.6f + L.sky_horizon * 0.4f) * L.ambient_scale;
+        c += sea_deep_colour(sea, v, s.key_dir, L.key_color, sky) * (tr * abyss);
+        tr *= 1.0f - abyss;
+    }
+    if (w.foam > 0.003f) {
+        // Whitewater: a lace of bubbles whose holes close as the cover grows; far off, only the cover.
+        // Thin foam is a veil of bubbles that light passes through; only dense foam is opaque.
+        const float lace = sea_foam_lace(w.fx, w.fz);
+        const float cover = std::min(w.foam, 1.0f);
+        const float sharp = smoothstep(1.0f - cover, 1.0f - cover + 0.4f, lace) * (0.3f + 0.7f * cover);
+        const float alpha = sharp + (cover * 0.7f - sharp) * smoothstep(0.02f, 0.12f, fp);
+        const float lit = 0.55f + 0.45f * max0(ndl);
+        const Vec3 foam = sea.foam_albedo * (s.ambient * 1.3f + s.key * lit + s.fill);
+        c = lerp(c, foam, alpha);
+        tr *= 1.0f - alpha;
+    }
+    return {c, Vec3{tr, tr, tr}};
+}
+
+// kSea with param[0] > 0: a breaker's lip (sea_breaker_lips), a thin sheet of water thrown over
+// the wave. Its own normal (two-sided, facing the eye); it mirrors the sky, lets light through
+// tinted by the water over its thickness, and glows with the sunlight scattered inside it,
+// strongly when the sun is behind it (the turquoise of a curling wave); `foam` whitens its edge
+// and all of it as it collapses.
+TW_NOINLINE SeaShaded shade_lip(const MaterialDesc& m, const ShadeFrame& f, const Surface& s, float foam) {
+    const SeaModel& sea = *f.lighting.sea;
+    const Lighting& L = f.lighting;
+    const Vec3 n = s.n, v = s.v;
+    const float ndv = max0(dot(n, v));
+    const float k = 1.0f - ndv;
+    const float fres = 0.02f + 0.98f * (k * k) * (k * k) * k;
+    const Vec3 env = sky_mirror(f, n, v, s.key_dir);
+    const float ndl = dot(n, s.key_dir);
+    Vec3 glint{};
+    if (ndl > 0.0f) {
+        const Vec3 h = normalize(s.key_dir + v);
+        const float ndh = max0(dot(n, h));
+        const float x = pow64(ndh);
+        glint = s.key * (x * x * 0.5f);
+    }
+    // Light through the sheet: tinted by its thickness along the view (~m.param[1] metres thick).
+    const Vec3 ext = sea.absorption + sea.scattering;
+    const float path = m.param[1] / std::max(ndv, 0.25f);
+    const Vec3 through{std::exp(-ext.x * path * 6.0f), std::exp(-ext.y * path * 6.0f),
+                       std::exp(-ext.z * path * 6.0f)};
+    const Vec3 tint{sea.scattering.x / ext.x, sea.scattering.y / ext.y, sea.scattering.z / ext.z};
+    const float back = max0(-dot(v, s.key_dir));
+    const Vec3 sky = (L.sky_zenith * 0.6f + L.sky_horizon * 0.4f) * L.ambient_scale;
+    const Vec3 glow = (s.key * (0.35f + 1.6f * back * back) + sky * 0.8f) * tint * (1.0f - through.y);
+    Vec3 c = env * fres + glint * m.specular + glow * (1.0f - fres);
+    Vec3 tr = through * (1.0f - fres);
+    if (foam > 0.003f) {
+        const float lace = sea_foam_lace(s.pos.x + 0.6f * s.pos.y, s.pos.z - 0.6f * s.pos.y);
+        const float alpha = smoothstep(1.0f - foam, 1.0f - foam + 0.35f, lace) * (0.4f + 0.6f * foam);
+        const Vec3 white = sea.foam_albedo * (s.ambient * 1.3f + s.key * (0.6f + 0.4f * max0(ndl)) + s.fill);
+        c = lerp(c, white, alpha);
+        tr = tr * (1.0f - alpha);
+    }
+    return {c, tr};
+}
+
 // atan2 from a minimax polynomial on [0, 1] (error ~1e-5 rad) and octant folding: plain float
 // arithmetic, several times cheaper than std::atan2, accurate enough for the halos below.
 TW_FORCEINLINE float fast_atan2(float y, float x) {
@@ -1216,7 +1458,8 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     const float fy = sy - t.oy;
     auto plane = [&](const float p[3]) { return p[0] + p[1] * fx + p[2] * fy; };
     const float w = 1.0f / plane(t.inv_w);
-    Vec3 n = normalize(Vec3{plane(t.attr[0]), plane(t.attr[1]), plane(t.attr[2])});
+    const Vec3 n_attr{plane(t.attr[0]), plane(t.attr[1]), plane(t.attr[2])};
+    Vec3 n = normalize(n_attr);
     const Vec3 pos = Vec3{plane(t.attr[3]), plane(t.attr[4]), plane(t.attr[5])} * w;
     const Vec3 to_eye = f.camera_pos - pos;
     const float dist = length(to_eye);
@@ -1235,7 +1478,8 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     const Vec3 sun_n = lit_through && dot(n, key_dir) < 0.0f ? -n : n;
     Vec3 key = L.key_color;
     if (f.shadow.cascades != 0 && m.model != ShadingModel::kEmissive && m.model != ShadingModel::kFlame &&
-        (dot(sun_n, key_dir) > sun_from || m.model == ShadingModel::kWater)) {
+        (dot(sun_n, key_dir) > sun_from || m.model == ShadingModel::kWater ||
+         m.model == ShadingModel::kSea)) {
         // Coloured shadows for opaque receivers only: a transparent surface would filter itself.
         if (f.shadow.transmit_slot != nullptr && !is_transparent(m)) {
             Vec3 tint;
@@ -1268,8 +1512,35 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     if (!kFragment && f.ao.ao && m.model != ShadingModel::kWater && m.model != ShadingModel::kEmissive &&
         m.model != ShadingModel::kFlame)
         ao = ssao_at(f.ao, px, py, w);
-    const Vec3 ambient = lerp(pc.amb_ground, pc.amb_sky, n.y * 0.5f + 0.5f) * ao;
-    const Vec3 fill = L.fill_color * (n_dot_f * ao);
+    Vec3 ambient = lerp(pc.amb_ground, pc.amb_sky, n.y * 0.5f + 0.5f) * ao;
+    Vec3 fill = L.fill_color * (n_dot_f * ao);
+
+    // Under the sea (Lighting::sea): the water dims and tints the light reaching an opaque point
+    // (sunlight through caustics) and the view of it, and scatters light of its own into that view.
+    SeaAt sea_at;
+    bool under = false;
+    Vec3 sea_view{}, sea_inscatter{};
+    if constexpr (!kFragment && !kCapture) {
+        if (L.sea != nullptr && m.model != ShadingModel::kSea && m.model != ShadingModel::kEmissive &&
+            m.model != ShadingModel::kFlame && pos.y < L.sea->level + L.sea->max_rise) {
+            const Vec3 sky = (L.sky_zenith * 0.6f + L.sky_horizon * 0.4f) * L.ambient_scale;
+            const Underwater uw =
+                sea_underwater(*L.sea, pos, v, key_dir, L.key_color, sky, L.time, pixel_footprint(f, dist));
+            sea_at.depth = uw.depth;
+            sea_at.wet = uw.wet;
+            sea_at.shine = uw.shine;
+            if (uw.depth > 0.0f) {
+                under = true;
+                sea_at.ox = uw.ox;
+                sea_at.oz = uw.oz;
+                key = key * uw.key;
+                ambient = ambient * uw.diffuse;
+                fill = fill * uw.diffuse;
+                sea_view = uw.view;
+                sea_inscatter = uw.inscatter;
+            }
+        }
+    }
     const Vec3 light = ambient + key * n_dot_l + fill;
     const Surface surf{pos, n, v, dist, key, key_dir, h, ambient, fill, light, spec, ao};
 
@@ -1411,6 +1682,23 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
         spec_k = r.spec_k;
         break;
     }
+    case ShadingModel::kCoast: {
+        const Shaded r = shade_coast(m, f, surf, sea_at);
+        c = r.c;
+        albedo = r.albedo;
+        pl_normal = r.normal;
+        spec_k = r.spec_k;
+        break;
+    }
+    case ShadingModel::kSea: {
+        // A breaker lip's whitewater rides in its vertex normals' length (attr/w: times w).
+        const float lip_foam = m.param[0] > 0.0f ? clamp01(length(n_attr) * w - 1.0f) : 0.0f;
+        const SeaShaded r = shade_sea(m, f, surf, lip_foam);
+        c = r.c;
+        glass_t = r.transmit;
+        point_lit = false;
+        break;
+    }
     case ShadingModel::kTextured: {
         albedo = m.base * tex_color;
         c = albedo * light + key * (m.specular * spec);
@@ -1470,6 +1758,7 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
         return c;
     }
     if (pc.lit_mask && point_lit) c += point_lights(L, f.shadow, pc.lit_mask, pos, pl_normal, v, albedo, spec_k);
+    if (under) c = c * sea_view + sea_inscatter;
 
     float fog;
     if (L.fog_height_falloff > 0.0f) {
@@ -1494,7 +1783,7 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
         // Additive surfaces hide nothing (T = 1) and only their fogged light adds.
         const Vec3 one{1.0f, 1.0f, 1.0f};
         Vec3 tr;
-        if (m.model == ShadingModel::kGlass) {
+        if (m.model == ShadingModel::kGlass || m.model == ShadingModel::kSea) {
             tr = glass_t;
         } else {
             // Coverage: opacity, shaped per model. Emissive bodies are thicker through the middle
@@ -1514,7 +1803,8 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
             tr = m.blend == Blend::kAdditive ? one : tint * (1.0f - a);
         }
         *transmit = tr;
-        if (m.model != ShadingModel::kGlass && m.blend == Blend::kAdditive) return c * fog;
+        if (m.model != ShadingModel::kGlass && m.model != ShadingModel::kSea && m.blend == Blend::kAdditive)
+            return c * fog;
         Vec3 front = fog_color * (1.0f - fog);
         if (pc.scatter_mask) front += point_scatter(f, pc, -v, dist);
         return c * fog + (one - tr) * front;
@@ -1643,26 +1933,53 @@ TW_NOINLINE Vec3 resolve_transparent_pixel(const ShadeFrame& f, const TriSetup* 
                                            const PointConsts& pc, const u32 (&ids)[kMaxSamples],
                                            const FragmentTile& ft, usize li, i32 px, i32 py,
                                            const Vec3* shaft, u32& shaded) {
-    // Opaque surfaces, grouped by triangle as in resolve_edge_pixel.
+    // Opaque surfaces, grouped by triangle as in resolve_edge_pixel, merge_edges included: a group
+    // continuing an earlier group's surface takes its colour.
     const SampleGroups<kSamples> g = group_samples<kSamples>(ids);
+    const float cx = float(px) + 0.5f, cy = float(py) + 0.5f;
     Vec3 opaque[kSamples];
     for (u32 k = 0; k < g.count; ++k) {
+        u32 same = k;
+        if (k > 0 && g.id[k] != kNoTriangle) {
+            const TriSetup& tk = tri_setup(chunk_setups, g.id[k]);
+            for (u32 j = 0; j < k && same == k; ++j)
+                if (g.id[j] != kNoTriangle && same_surface(f, tri_setup(chunk_setups, g.id[j]), tk, cx, cy))
+                    same = j;
+        }
+        if (same < k) {
+            opaque[k] = opaque[same];
+            continue;
+        }
         float sx, sy;
         sample_centroid<kSamples>(g.mask[k], px, py, sx, sy);
         opaque[k] = shade_point<false>(f, chunk_setups, pc, g.id[k], sx, sy, px, py);
         ++shaded;
     }
 
-    // Fragments, nearest first.
+    // Fragments, nearest first. Adjacent triangles of one merge_edges surface (they cover
+    // different samples) are one layer: shaded once, at the centroid of the first one's samples.
     const u32 count = ft.count[li];
     Vec3 emit[kMaxFragments], trans[kMaxFragments];
     u32 fmask[kMaxFragments];
     for (u32 l = 0; l < count; ++l) {
         fmask[l] = ft.mask[l * kTilePixels + li];
+        const u32 id = ft.id[l * kTilePixels + li];
+        u32 same = l;
+        if (l > 0) {
+            const TriSetup& tl = tri_setup(chunk_setups, id);
+            for (u32 j = 0; j < l && same == l; ++j)
+                if ((fmask[j] & fmask[l]) == 0 &&
+                    same_surface(f, tri_setup(chunk_setups, ft.id[j * kTilePixels + li]), tl, cx, cy))
+                    same = j;
+        }
+        if (same < l) {
+            emit[l] = emit[same];
+            trans[l] = trans[same];
+            continue;
+        }
         float sx, sy;
         sample_centroid<kSamples>(fmask[l], px, py, sx, sy);
-        emit[l] =
-            shade_point<true>(f, chunk_setups, pc, ft.id[l * kTilePixels + li], sx, sy, px, py, &trans[l]);
+        emit[l] = shade_point<true>(f, chunk_setups, pc, id, sx, sy, px, py, &trans[l]);
         ++shaded;
     }
 

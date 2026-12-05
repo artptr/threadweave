@@ -9,6 +9,8 @@
 
 namespace tw {
 
+struct SeaModel;
+
 // How a material is shaded. Each model reads the MaterialDesc fields noted next to it.
 enum class ShadingModel : u32 {
     kMetal,    // base, specular, rim_color * rim (fresnel-ish rim)
@@ -93,6 +95,21 @@ enum class ShadingModel : u32 {
     // rim_color, amount rim) in patches on the flatter tops, and a grainy relief that bumps the
     // shading normal near the eye; specular.
     kBoulder,
+    // Sea surface (Lighting::sea, use Blend::kAlpha on a MeshInstance::sea_surface mesh): the
+    // sea's own normals (chop, surf, filtered ripples), fresnel reflection of the sky, a sun glint
+    // widened by the ripples filtered away, whitewater in a lace of bubbles, light through thin
+    // crests. It transmits (1 - fresnel) of what lies under it, whose shading carries the water's
+    // absorption and scattering (see sea_underwater). specular scales the glint.
+    // param[0] > 0: a breaker lip mesh (sea_breaker_lips; use two_sided): shaded with its own
+    // normal as a sheet of water param[1] metres thick, glowing with the light inside it; the
+    // length of its vertex normals above 1 is its whitewater.
+    kSea,
+    // Coast ground (sand, seabed, hills), meant to lie under a Lighting::sea: base tints the sand;
+    // dry sand is pale and grainy, sand the swash wets is darker and shines with the sky while
+    // it drains; under water, wave ripples in the sand and dark seagrass meadows (param[0]: depth
+    // where they start, param[1]: their share of the seabed). Above param[2] (height) the ground
+    // turns into scrub and rock (green rim_color). specular.
+    kCoast,
 };
 
 // How a material's surfaces combine with what lies behind them. Transparent materials (not
@@ -344,6 +361,9 @@ struct Lighting {
     std::span<const MaterialDesc> materials;
     // Texture table indexed by MaterialDesc::texture. The scene owns the storage.
     std::span<const Texture> textures;
+    // A sea (render/sea.hpp), owned by the scene: displaces MeshInstance::sea_surface meshes,
+    // shades kSea, and filters the light of every opaque surface under its water. nullptr: none.
+    const SeaModel* sea = nullptr;
 };
 
 // One rendered shadow cascade, as the shading pass reads it. Light space is the orthonormal basis

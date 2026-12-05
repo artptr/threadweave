@@ -53,11 +53,13 @@ There is no human in the loop to look at a window. After any rendering change:
 - `engine/math` `Vec3/Vec4/Mat4`, reverse-Z infinite perspective
 - `engine/render` framebuffer, mesh (SoA), raster (clip/setup/tile raster), shading, pipeline, PPM I/O,
   texture (mip-mapped 8-bit planes for textured / alpha-tested cutout cards, ARCHITECTURE.md 3g),
-  shadow_cache (cached sun-cascade depth of static casters, ARCHITECTURE.md stage S)
+  shadow_cache (cached sun-cascade depth of static casters, ARCHITECTURE.md stage S),
+  sea (analytic animated sea: waves, surf, swash, foam, caustics, underwater light, ARCHITECTURE.md 5),
+  heightfield (nested height grids that ground meshes moving with the camera are displaced by)
 - `engine/demo` demo scenes behind `Scene` / `make_scene` (`sanctuary` = app default, `knot` = bench default,
   `jungle` = lost city in a rainforest, `castle` = moonlit castle with torches and guards,
   `tree` = a procedurally grown oak in a meadow, `forest` = a dense fir wood on hills, with
-  baked cutout cards and impostors); `procedural.hpp` has the construction-time noise
+  baked cutout cards and impostors, `coast` = a Mediterranean beach with surf, swash and caustics); `procedural.hpp` has the construction-time noise
   and RNG, `geometry.hpp` the mesh-building helpers, `tree_gen.hpp` the tree generator,
   `grass.hpp` instanceable grass tiles in layers that a scene shrinks away with distance,
   `fir_gen.hpp` the fir generator, `impostor_bake.hpp` bakes geometry into texture atlases
