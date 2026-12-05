@@ -318,6 +318,7 @@ void Pipeline::transform(std::span<const MeshInstance> instances, std::span<cons
         any_cutout_ |= m.cutout && inst.mesh->triangle_count() > 0;
         add_range(inst.mesh, i, inst.casts_shadow && !inst.shadow_mesh && !transparent, transparent,
                   !m.two_sided, transmits, m.texture >= 0);
+        ranges_.back().sun = !(caching_ && inst.sun_cached);
         TW_CHECK(!inst.sea_surface || lighting.sea != nullptr);
         ranges_.back().sea = inst.sea_surface;
         ranges_.back().ground = inst.height_field;
@@ -325,8 +326,10 @@ void Pipeline::transform(std::span<const MeshInstance> instances, std::span<cons
     stats_.triangles_in = triangles; // the main view draws only these; proxies follow
     if (shadow_tiles_ > 0)
         for (u32 i = 0; i < instances.size(); ++i)
-            if (instances[i].shadow_mesh && instances[i].casts_shadow)
+            if (instances[i].shadow_mesh && instances[i].casts_shadow) {
                 add_range(instances[i].shadow_mesh, i, true, false, true, false, false);
+                ranges_.back().sun = !(caching_ && instances[i].sun_cached);
+            }
     shadow_triangles_in_ = triangles;
 
     for (AlignedArray<float>* s : {&cx_, &cy_, &cz_, &cw_, &wx_, &wy_, &wz_, &nx_, &ny_, &nz_})
@@ -384,7 +387,7 @@ void Pipeline::transform(std::span<const MeshInstance> instances, std::span<cons
                     seg.outcodes = vertex_outcodes(base + seg.begin, base + seg.end, cx_.data(), cy_.data(),
                                                    cz_.data(), cw_.data(), outcode_.data());
                 // Only casting ranges are read by the shadow setup.
-                if (light_space && (range.casts || range.transmits))
+                if (light_space && ((range.casts && range.sun) || range.transmits))
                     light_space_range(shadow_.right, shadow_.up, shadow_.fwd, base + seg.begin,
                                       base + seg.end, wx_.data(), wy_.data(), wz_.data(), lx_.data(),
                                       ly_.data(), ld_.data());
@@ -769,7 +772,9 @@ void Pipeline::shadow_setup_and_bin(const Lighting& lighting) {
         for (u32 tri = begin; tri < end; ++tri) {
             while (ranges_[inst].end_triangle <= tri) ++inst;
             const InstanceRange& range = ranges_[inst];
-            if (!range.casts && !range.transmits) { // a proxy casts for this instance, or none
+            // Nothing to cast: a proxy casts for this instance, or none does, or only the cached
+            // sun would and no point light shadows.
+            if (!range.transmits && !(range.casts && (range.sun || points))) {
                 tri = std::min(end, range.end_triangle) - 1;
                 continue;
             }
@@ -811,7 +816,7 @@ void Pipeline::shadow_setup_and_bin(const Lighting& lighting) {
             // so back-face culling keeps exactly the faces turned away from the light.
             const u32 vi[3] = {base + idx[0], base + idx[2], base + idx[1]};
 
-            if (cascades) {
+            if (cascades && range.sun) {
                 const float x[3] = {lx_[vi[0]], lx_[vi[1]], lx_[vi[2]]};
                 const float y[3] = {ly_[vi[0]], ly_[vi[1]], ly_[vi[2]]};
                 const float d[3] = {ld_[vi[0]], ld_[vi[1]], ld_[vi[2]]};

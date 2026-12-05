@@ -811,6 +811,12 @@ JungleScene::JungleScene()
         instances_[kInstBird0 + 3 * b + 2] = {&bird_wing_r_, Mat4::identity(), kMatMacawBlue};
     }
 
+    for (u32 i = 0; i < kInstBird0; ++i) {
+        static_.push_back(instances_[i]);
+        instances_[i].sun_cached = true;
+    }
+    lighting_.shadow.cache_static = true;
+
     // --- Lighting: bright humid morning ---------------------------------------------------------
     lighting_.key_dir = {-0.55f, 0.5f, 0.65f};
     lighting_.key_color = {2.0f, 1.7f, 1.15f};

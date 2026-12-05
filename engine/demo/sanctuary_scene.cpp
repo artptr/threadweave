@@ -223,6 +223,18 @@ SanctuaryScene::SanctuaryScene()
     instances_[kInstShards] = {&shards_, Mat4::identity(), kMatCrystalCyan, &shards_};
     for (u32 i = 0; i < kOrbs; ++i) instances_[kInstOrb0 + i] = {&orb_, Mat4::identity(), kMatOrb0 + i};
 
+    // Everything but the knot, its shards and the orbs never moves: their sun shadows are cached
+    // (rendered into the cascades only when the cascades' windows move), so they leave the
+    // per-frame cascades (MeshInstance::sun_cached). They still cast into the orbs' cube maps,
+    // which move with the orbs. The water's surface is displaced in shading, not in its mesh.
+    for (const u32 id : {u32(kInstTerrain), u32(kInstWater), u32(kInstFloor), u32(kInstStone),
+                         u32(kInstFoliage), u32(kInstBark), u32(kInstCrystalViolet),
+                         u32(kInstCrystalCyan)}) {
+        static_.push_back(instances_[id]);
+        instances_[id].sun_cached = true;
+    }
+    lighting_.shadow.cache_static = true;
+
     lighting_.key_dir = {-0.80f, 0.30f, -0.30f};
     lighting_.key_color = {1.7f, 1.2f, 0.75f};
     lighting_.fill_dir = {0.6f, 0.35f, 0.5f};

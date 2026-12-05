@@ -274,3 +274,50 @@ TW_TEST(cached_shadows_are_deterministic_across_thread_counts) {
     }
     TW_EXPECT(h[0] == h[1] && h[1] == h[2]);
 }
+
+TW_TEST(sun_cached_caster_still_casts_into_point_maps) {
+    // The box's sun shadow comes from the cache (MeshInstance::sun_cached), but the cache covers
+    // the cascades only: the box must still occlude the point light.
+    PointScene s;
+    s.instances[2].sun_cached = true;
+    const MeshInstance statics[1] = {s.instances[2]};
+    s.lighting.shadow.cascades = 2;
+    s.lighting.shadow.resolution = 256;
+    s.lighting.shadow.splits[0] = 8.0f;
+    s.lighting.shadow.splits[1] = 30.0f;
+    s.lighting.shadow.cache_static = true;
+    Lighting off = s.lighting;
+    off.shadow.point_resolution = 0;
+    JobSystem jobs(4);
+    Pipeline pipeline(jobs);
+    Framebuffer on_fb(320, 180), off_fb(320, 180);
+    pipeline.render(s.instances, s.cam, s.lighting, on_fb, statics);
+    TW_EXPECT(pipeline.stats().shadow_cache_tiles > 0);
+    pipeline.render(s.instances, s.cam, off, off_fb, statics);
+    u32 x, y;
+    project(s.cam, on_fb, {3.0f, 0.0f, 0.0f}, x, y); // behind the box, seen from the light
+    TW_EXPECT(luma(on_fb, x, y) * 10 < luma(off_fb, x, y) * 6);
+}
+
+TW_TEST(sun_cached_casters_cast_into_cascades_without_cache) {
+    // With the cache, sun_cached casters give the same frame as casters left out of the frame's
+    // instances; without it they cast into the cascades as usual.
+    CachedScene ref, s;
+    for (usize i = 1; i < s.instances.size(); ++i) {
+        s.instances[i].casts_shadow = true;
+        s.instances[i].sun_cached = true;
+    }
+    JobSystem jobs(4);
+    Pipeline pa(jobs), pb(jobs);
+    Framebuffer a(320, 180), b(320, 180);
+    TW_EXPECT(s.render(pa, a) == ref.render(pb, b));
+
+    s.lighting.shadow.cache_static = false;
+    s.render(pa, a);
+    TW_EXPECT(pa.stats().shadow_cache_tiles == 0);
+    s.lighting.shadow.cascades = 0;
+    s.render(pa, b);
+    u32 x, y;
+    project(s.cam, a, {-1.6f, 0.0f, -1.0f}, x, y); // the origin box's shadow, as with the cache
+    TW_EXPECT(luma(a, x, y) * 10 < luma(b, x, y) * 7);
+}

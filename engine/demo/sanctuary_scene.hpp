@@ -4,6 +4,7 @@
 #include "render/mesh.hpp"
 
 #include <array>
+#include <vector>
 
 namespace tw {
 
@@ -22,6 +23,7 @@ public:
     void update(double t) override;
 
     std::span<const MeshInstance> instances() const override { return instances_; }
+    std::span<const MeshInstance> static_casters() const override { return static_; }
     const Camera& camera() const override { return camera_; }
     const Lighting& lighting() const override { return lighting_; }
 
@@ -60,6 +62,9 @@ private:
     Mesh knot_, knot_shadow_, shards_, orb_;
     std::array<MaterialDesc, kMatCount> materials_{};
     std::array<MeshInstance, kInstCount> instances_{};
+    // Casters that never move, cached in the sun cascades (ShadowSettings::cache_static). The
+    // animated knot, shards and orbs still cast every frame.
+    std::vector<MeshInstance> static_;
     Camera camera_;
     Lighting lighting_;
 };

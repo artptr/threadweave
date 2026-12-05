@@ -4,6 +4,7 @@
 #include "render/mesh.hpp"
 
 #include <array>
+#include <vector>
 
 namespace tw {
 
@@ -24,6 +25,7 @@ public:
     void update(double t) override;
 
     std::span<const MeshInstance> instances() const override { return instances_; }
+    std::span<const MeshInstance> static_casters() const override { return static_; }
     const Camera& camera() const override { return camera_; }
     const Lighting& lighting() const override { return lighting_; }
 
@@ -73,6 +75,10 @@ private:
     Mesh bird_body_, bird_wing_l_, bird_wing_r_;
     std::array<MaterialDesc, kMatCount> materials_{};
     std::array<MeshInstance, kInstCount> instances_{};
+    // Everything but the circling macaws never moves: its sun shadows are cached
+    // (ShadowSettings::cache_static) and left out of the per-frame cascades
+    // (MeshInstance::sun_cached).
+    std::vector<MeshInstance> static_;
     Camera camera_;
     Lighting lighting_;
 };

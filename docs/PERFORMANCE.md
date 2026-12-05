@@ -1285,3 +1285,84 @@ flight, over the shallows), previous entry → now: 1 thread 370.68 → 567.79 m
 1.354 → 1.612 shading evaluations per pixel. Most of it is the view: from a few metres up over
 the water most of the frame is water over seabed (two surfaces per pixel); the transform pays
 for the height-field lookups (four bilinear samples per vertex for the slope, per grid blended).
+
+### 2026-12-05 — full-scene profile: shading first, then static shadow maps
+
+Ran all seven scenes with `tw_bench --threads 1,8,10 --frames 60 --warmup 20` (1280×720, MSAA 4×,
+shadows/AO/bloom on) to pick the next target. Frame times, and the share of the frame that each
+stage takes at 1 thread:
+
+| scene     | 1 thread | 8 threads | 10 threads | shade cpu / frame | shadow / frame (1 thr) | dominant cost |
+|-----------|---------:|----------:|-----------:|------------------:|-----------------------:|---------------|
+| knot      |    83.91 |     12.27 |      12.28 | 60%               | 11%                    | shading       |
+| sanctuary |   163.80 |     24.64 |      24.10 | 60%               | 15%                    | shading       |
+| jungle    |   289.97 |     40.91 |      40.04 | 50%               | 15%                    | shading, shadow maps, setup |
+| castle    |   304.91 |     43.38 |      41.75 | 71%               | 12%                    | shading, shafts, shadow maps |
+| tree      |   335.92 |     48.87 |      46.97 | 54%               | 9%                     | shading, raster (leaf blades) |
+| forest    |   457.17 |     64.28 |      61.80 | 52%               | 1% (cached)            | shading, raster (cutout cards) |
+| coast     |   586.71 |     84.11 |      78.74 | 88%               | —                      | sea evaluation (two surfaces per water pixel) |
+
+Shading is 50–88% of the frame everywhere and scales worst (its summed CPU time grows with thread
+count: knot 50.6 → 65.1 ms at 1 → 10 threads), so the structural fix remains the roadmap's SoA
+shading packets — too large to take on as a quick win. The shadow pass is 9–15% of the frame in
+every shadowed scene except `forest`, which already caches its static casters.
+
+Spot profiles of the heaviest scenes: `coast` is `sea_underwater` / `sea_surface` / caustics / foam
+lace (~60% of its CPU); `forest` and `tree` are the cutout rasterizer (`raster_cutout_samples_in_tile`)
+and MSAA edge shading; `castle` is shading, halos, point-light cube maps and shafts.
+
+### 2026-12-05 — `sanctuary`/`jungle`: cache the static sun shadows
+
+`ShadowSettings::cache_static` was implemented and used by `forest` only. The benchmark shows why
+the other shadowed scenes should use it: their sun cascades are rasterized from scratch every
+frame although their casters never move (only the knot/shards/orbs in `sanctuary`, only the
+macaws in `jungle`). Both scenes now pass their static casters to `Pipeline::render` and mark
+them `MeshInstance::sun_cached`, which leaves them out of the per-frame cascades; the dynamic
+meshes still cast every frame.
+
+Engine change: `sun_cached` is new. A first version simply set `casts_shadow = false` on the
+static instances, as `forest` does. That is wrong for `sanctuary`: its six orbs cast point-light
+shadows (cube maps, `point_resolution` defaults to 256), and the cache covers the sun's cascades
+only, so the ruins, terrain and crystals stopped occluding the orb lights (light leaking through
+the pillars onto the altar and floor). A `sun_cached` instance keeps casting into point-light
+maps, and into the cascades as well whenever the cache is not in use. Ranges get a `sun` flag;
+the shadow setup skips the cascades for them and the transform skips their light-space
+coordinates. Scenes that do not set it render bit-identically (`forest`, `jungle` hashes
+unchanged). Tests: `sun_cached_caster_still_casts_into_point_maps` (fails if cached ranges are
+skipped outright), `sun_cached_casters_cast_into_cascades_without_cache`.
+
+`tw_bench --scene sanctuary --threads 1,8,10 --frames 60` (one run, HEAD → this change), and for
+`jungle` `--threads 1,8,10 --frames 40 --warmup 15`, mean of two runs, before → after:
+
+| scene     | threads | frame ms        | shadow ms      | speedup |
+|-----------|--------:|----------------:|---------------:|--------:|
+| sanctuary | 1       | 158.53 → 147.36 | 22.62 → 11.23  | 1.08×   |
+| sanctuary | 8       |  23.75 → 22.58  |  4.14 → 2.82   | 1.05×   |
+| sanctuary | 10      |  22.51 → 21.38  |  3.71 → 2.52   | 1.05×   |
+| jungle    | 1       | 284.27 → 245.16 | 41.74 → 2.23   | 1.16×   |
+| jungle    | 8       |  39.69 → 33.86  |  6.46 → 0.79   | 1.17×   |
+| jungle    | 10      |  38.95 → 33.22  |  6.28 → 0.80   | 1.17×   |
+
+`jungle`'s shadow stage is ~19× cheaper; `sanctuary`'s only halves, because its static scenery
+still renders into the 36 orb cube faces every frame (the first, wrong version measured
+142.3 / 21.6 ms at 1 / 8 threads exactly because it dropped that work). The frame also gains less
+than the shadow stage because the cache copies the cached tiles into each cascade, and the windows
+move with the camera, so a few tiles render each frame.
+
+Quality: both scenes render visually identically before and after (checked at t = 7 s and 50 s).
+Per channel, the mean absolute difference is 0.11–0.44 of 255 and ≤ 1.2% of pixels differ by more
+than 8 levels; the differences lie on sun-shadow edges (`sanctuary` at t = 7 s: mean max-channel
+difference 0.20, 0.54% of pixels over 8 levels; the dropped first version had 0.38 and 1.20%,
+the extra all around the orbs). The cache's cascade texel grid is 6.7% coarser
+(`res - kTileSize` texels to leave a tile of margin for window snapping), so edges shift by a
+fraction of a texel — the same tradeoff `forest` already makes. Not bit-identical, and not enabled
+for `castle`/`tree`/`knot`: `castle`'s thin window holes and moonlight beams visibly change with
+the coarser grid, and `tree`/`knot` are animated. `ctest` passes, and the frame hash is identical
+for 1/4/10 threads in both modified scenes.
+
+Also tried and dropped (measured neutral or worse, reverted): a height-only first evaluation in
+`sea_underwater` (above-water points then paid for two evaluations), skipping foam in the surface
+evaluation used only for the seabed (within noise), and a brief spin before the job system sleeps
+(within noise on this machine). Next candidates, in order of expected gain: sharing the sea surface
+evaluation between a water fragment and the seabed under it (`coast`), SoA shading/PCF packets,
+and the SSAO blur/upsample vectorization.

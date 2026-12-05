@@ -42,6 +42,10 @@ struct MeshInstance {
     // from the eye times `height_spacing`).
     const HeightField* height_field = nullptr;
     float height_spacing = 0.02f;
+    // Also among Pipeline::render's static_casters: while the shadow cache is in use
+    // (ShadowSettings::cache_static), its sun shadow comes from the cache and it casts only into
+    // point-light maps. Without the cache it casts into the cascades as usual.
+    bool sun_cached = false;
 };
 
 struct Camera {
@@ -131,6 +135,7 @@ private:
         bool cull;        // back faces are culled (not two-sided)
         bool transmits;   // a transparent caster of coloured sun shadows (ShadowSettings::transmit)
         bool textured;    // MaterialDesc::texture >= 0: setups get a CardSetup
+        bool sun = true;  // casts also into the sun's cascades (false: the shadow cache holds them)
         bool sea = false; // MeshInstance::sea_surface: displaced to the sea's height
         const HeightField* ground = nullptr; // MeshInstance::height_field
         // Main view: every vertex lies outside one and the same frustum plane, so every triangle

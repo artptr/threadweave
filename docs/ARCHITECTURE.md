@@ -74,6 +74,10 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
    - each frame's shadow raster starts a sun tile from its cached copy instead of 0 and adds the
      frame's own (dynamic) casters, max depth as usual. A static caster may give
      `shadow_mesh_far`, cast in cascades from `far_from` on;
+   - the cache covers the sun only. A static instance that is also drawn among the frame's
+     instances either casts nothing there (`casts_shadow = false`) or, where point lights cast
+     shadows, sets `MeshInstance::sun_cached`: it still casts into the cube maps, and into the
+     cascades too whenever the cache is off;
    - the lookups are unchanged: they select cascades by containment.
    Cube maps for point lights (`ShadowSettings::point_resolution` per face):
    - six reverse-Z perspective faces around the light (`kCubeFaces`), each a little wider than
