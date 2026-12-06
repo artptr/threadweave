@@ -1210,8 +1210,10 @@ struct SeaShaded {
 // kSea: the surface of Lighting::sea at s.pos (see ShadingModel::kSea).
 TW_NOINLINE SeaShaded shade_lip(const MaterialDesc& m, const ShadeFrame& f, const Surface& s, float foam);
 
+// `out`: the evaluated surface, for sharing with the seabed shaded under this water fragment
+// (see sea_underwater).
 TW_NOINLINE SeaShaded shade_sea(const MaterialDesc& m, const ShadeFrame& f, const Surface& s,
-                                float lip_foam) {
+                                float lip_foam, SeaSurface* out = nullptr) {
     if (m.param[0] > 0.0f) return shade_lip(m, f, s, lip_foam);
     const SeaModel& sea = *f.lighting.sea;
     const Vec3 v = s.v;
@@ -1220,6 +1222,7 @@ TW_NOINLINE SeaShaded shade_sea(const MaterialDesc& m, const ShadeFrame& f, cons
     const float fpe = fp / std::sqrt(std::max(std::fabs(v.y), 0.02f));
     const SeaSurface w = sea_surface(sea, s.pos.x, s.pos.z, f.lighting.time, fpe, true,
                                      std::numeric_limits<float>::quiet_NaN());
+    if (out) *out = w;
     Vec3 n = normalize(Vec3{-w.gx, 1.0f, -w.gz});
     float ndv = dot(n, v);
     if (ndv < 0.05f) { // a filtered wave face turned from the eye: bend it back
@@ -1432,10 +1435,14 @@ TW_FORCEINLINE Vec3 fog_colour(const Lighting& L, Vec3 v, Vec3 key_dir) {
 
 // kCapture: stop after the material and return nothing; `captured` gets its albedo and shading
 // normal (capture mode, see CapturePlanes).
+// `sea_hint`: the surface evaluation of the water fragment over this pixel, shared with the
+// seabed under it (see sea_underwater); `sea_out`: set to the surface evaluation when this point
+// is a water surface.
 template <bool kFragment, bool kCapture = false>
 TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chunk_setups,
                                 const PointConsts& pc, u32 id, float sx, float sy, i32 px, i32 py,
-                                Vec3* transmit = nullptr, Shaded* captured = nullptr) {
+                                Vec3* transmit = nullptr, Shaded* captured = nullptr,
+                                const SeaSurface* sea_hint = nullptr, SeaSurface* sea_out = nullptr) {
     const Lighting& L = f.lighting;
     const Vec3 key_dir = pc.key_dir, fill_dir = pc.fill_dir;
     if (id == kNoTriangle) {
@@ -1529,8 +1536,8 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
         if (L.sea != nullptr && m.model != ShadingModel::kSea && m.model != ShadingModel::kEmissive &&
             m.model != ShadingModel::kFlame && pos.y < L.sea->level + L.sea->max_rise) {
             const Vec3 sky = (L.sky_zenith * 0.6f + L.sky_horizon * 0.4f) * L.ambient_scale;
-            const Underwater uw =
-                sea_underwater(*L.sea, pos, v, key_dir, L.key_color, sky, L.time, pixel_footprint(f, dist));
+            const Underwater uw = sea_underwater(*L.sea, pos, v, key_dir, L.key_color, sky, L.time,
+                                                 pixel_footprint(f, dist), sea_hint);
             sea_at.depth = uw.depth;
             sea_at.wet = uw.wet;
             sea_at.shine = uw.shine;
@@ -1698,7 +1705,7 @@ TW_FORCEINLINE Vec3 shade_point(const ShadeFrame& f, const TriSetup* const* chun
     case ShadingModel::kSea: {
         // A breaker lip's whitewater rides in its vertex normals' length (attr/w: times w).
         const float lip_foam = m.param[0] > 0.0f ? clamp01(length(n_attr) * w - 1.0f) : 0.0f;
-        const SeaShaded r = shade_sea(m, f, surf, lip_foam);
+        const SeaShaded r = shade_sea(m, f, surf, lip_foam, sea_out);
         c = r.c;
         glass_t = r.transmit;
         point_lit = false;
@@ -1938,34 +1945,18 @@ TW_NOINLINE Vec3 resolve_transparent_pixel(const ShadeFrame& f, const TriSetup* 
                                            const PointConsts& pc, const u32 (&ids)[kMaxSamples],
                                            const FragmentTile& ft, usize li, i32 px, i32 py,
                                            const Vec3* shaft, u32& shaded) {
-    // Opaque surfaces, grouped by triangle as in resolve_edge_pixel, merge_edges included: a group
-    // continuing an earlier group's surface takes its colour.
     const SampleGroups<kSamples> g = group_samples<kSamples>(ids);
     const float cx = float(px) + 0.5f, cy = float(py) + 0.5f;
-    Vec3 opaque[kSamples];
-    for (u32 k = 0; k < g.count; ++k) {
-        u32 same = k;
-        if (k > 0 && g.id[k] != kNoTriangle) {
-            const TriSetup& tk = tri_setup(chunk_setups, g.id[k]);
-            for (u32 j = 0; j < k && same == k; ++j)
-                if (g.id[j] != kNoTriangle && same_surface(f, tri_setup(chunk_setups, g.id[j]), tk, cx, cy))
-                    same = j;
-        }
-        if (same < k) {
-            opaque[k] = opaque[same];
-            continue;
-        }
-        float sx, sy;
-        sample_centroid<kSamples>(g.mask[k], px, py, sx, sy);
-        opaque[k] = shade_point<false>(f, chunk_setups, pc, g.id[k], sx, sy, px, py);
-        ++shaded;
-    }
 
     // Fragments, nearest first. Adjacent triangles of one merge_edges surface (they cover
     // different samples) are one layer: shaded once, at the centroid of the first one's samples.
+    // A water surface among them evaluates the surface it is made of; the seabed shaded below
+    // reuses that evaluation instead of evaluating the surface again.
     const u32 count = ft.count[li];
     Vec3 emit[kMaxFragments], trans[kMaxFragments];
     u32 fmask[kMaxFragments];
+    SeaSurface sea_hint;
+    bool have_sea_hint = false;
     for (u32 l = 0; l < count; ++l) {
         fmask[l] = ft.mask[l * kTilePixels + li];
         const u32 id = ft.id[l * kTilePixels + li];
@@ -1982,9 +1973,37 @@ TW_NOINLINE Vec3 resolve_transparent_pixel(const ShadeFrame& f, const TriSetup* 
             trans[l] = trans[same];
             continue;
         }
+        // The water surface (not a breaker lip) is the only fragment whose evaluation the opaque
+        // surfaces behind it can use; the nearest one wins.
+        const MaterialDesc& m = f.lighting.materials[tri_setup(chunk_setups, id).material];
+        SeaSurface* out =
+            (!have_sea_hint && m.model == ShadingModel::kSea && m.param[0] <= 0.0f) ? &sea_hint : nullptr;
         float sx, sy;
         sample_centroid<kSamples>(fmask[l], px, py, sx, sy);
-        emit[l] = shade_point<true>(f, chunk_setups, pc, id, sx, sy, px, py, &trans[l]);
+        emit[l] = shade_point<true>(f, chunk_setups, pc, id, sx, sy, px, py, &trans[l], nullptr, nullptr, out);
+        have_sea_hint |= out != nullptr;
+        ++shaded;
+    }
+
+    // Opaque surfaces, grouped by triangle as in resolve_edge_pixel, merge_edges included: a group
+    // continuing an earlier group's surface takes its colour.
+    Vec3 opaque[kSamples];
+    const SeaSurface* hint = have_sea_hint ? &sea_hint : nullptr;
+    for (u32 k = 0; k < g.count; ++k) {
+        u32 same = k;
+        if (k > 0 && g.id[k] != kNoTriangle) {
+            const TriSetup& tk = tri_setup(chunk_setups, g.id[k]);
+            for (u32 j = 0; j < k && same == k; ++j)
+                if (g.id[j] != kNoTriangle && same_surface(f, tri_setup(chunk_setups, g.id[j]), tk, cx, cy))
+                    same = j;
+        }
+        if (same < k) {
+            opaque[k] = opaque[same];
+            continue;
+        }
+        float sx, sy;
+        sample_centroid<kSamples>(g.mask[k], px, py, sx, sy);
+        opaque[k] = shade_point<false>(f, chunk_setups, pc, g.id[k], sx, sy, px, py, nullptr, nullptr, hint);
         ++shaded;
     }
 
