@@ -22,8 +22,12 @@ constexpr float kShoreOx = -5.5f, kShoreOz = 0.0f;      // the camera stands on 
 constexpr float kHeadX = 1127.0f, kHeadZ = -2119.0f;
 constexpr float kHeadAx = -0.8f, kHeadAz = -0.6f; // its long axis, seawards
 
-// Surf: one wave train of this period, arriving 15 degrees off the shore normal in deep water.
+// Surf: one wave train of this period, arriving square to the shore. Any angle in deep water makes
+// each crest reach the sand at one end first, so its break races along the beach at omega / k_along
+// (48 m/s at 15 degrees), crawling past an eye that moves along the shore like a snake; a bay's
+// refraction turns real swell nearly square to its beach anyway.
 constexpr float kSurfPeriod = 8.0f; // a long, lazy swell
+constexpr float kSurfAngle = 0.0f;  // degrees off the shore normal in deep water
 constexpr float kSeeDepth = 40.0f;
 constexpr float kBoreHeight = 0.15f; // typical height of a broken wave reaching the shore
 
@@ -99,7 +103,7 @@ struct SurfPhase {
     SurfPhase() {
         omega = kTwoPi / kSurfPeriod;
         const float k_deep = omega * omega / 9.81f;
-        k_along = k_deep * std::sin(15.0f * kPi / 180.0f);
+        k_along = k_deep * std::sin(kSurfAngle * kPi / 180.0f);
         const u32 n = u32(kFar / kStep) + 1;
         phi.resize(n);
         k_cross.resize(n);

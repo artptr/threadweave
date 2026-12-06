@@ -447,9 +447,14 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      coast, nested finest first, holding per node the ground height, the phase of the surf's wave
      train and its wave vector (the scene integrates the shallow-water wavenumber across the shore
      and keeps the along-shore one, Snell's law, so crests turn towards the beach), and the phase
-     the train has where it reaches the shoreline. Off every field the sea is `open_depth` deep.
+     the train has where it reaches the shoreline. The coast sends its swell in square to the
+     shore: at any deep-water angle a crest reaches the sand at one end first and its break races
+     along the beach at `omega / k_along` (48 m/s at 15 degrees), crawling along past a moving eye. Off every field the sea is `open_depth` deep.
    - **Surf.** Each wave of the train has its own height (hashed from its cycle number) and a
-     slowly varying along-shore factor. Heights shoal by Green's law and saturate at
+     slowly varying along-shore factor, which scales the height only: breaking (where, when, the
+     crest's steepening, the lip) follows the unscaled height, so a crest breaks along the whole
+     beach at once instead of first where the surf is largest and then running off along the shore
+     from there both ways. Heights shoal by Green's law and saturate at
      `breaker_index` times the depth (a smooth min); the profile is two raised-cosine halves,
      squared, whose crest moves from mid-cycle towards the front as the wave nears breaking (a
      steep face). The mean wave's mean is subtracted, so all waves share a trough and the surface

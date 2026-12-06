@@ -199,16 +199,34 @@ struct SurfWave {
     float beta;   // shoaled height / breaking height: >= 1 breaking or broken
     float crest;  // phase of the crest within the cycle (0.5 symmetric, -> 1 steep front)
 };
-TW_FORCEINLINE SurfWave surf_wave(const SeaModel& s, float h0, float depth, float size) {
-    const float hs = shoaled(s, h0 * size, depth);
-    const float hb = s.breaker_index * std::max(depth, 0.0f);
-    const float beta = hs / std::max(hb, 1e-4f);
+// The depth-only part of surf_wave: one point looks up two or three wave sizes at the same depth
+// (its own wave, the mean one, the last crest), each paying for the same shoaling and breaking
+// height. Hoist them (a couple of square roots and a divide per wave).
+struct SurfShoal {
+    float gain;   // shoaled(h0, depth) / h0
+    float max_hb; // breaker height, floored (the denominator of beta)
+};
+TW_FORCEINLINE SurfShoal surf_shoal(const SeaModel& s, float depth) {
+    const float d = std::max(depth, 0.01f);
+    return {d < s.surf_ref_depth ? std::sqrt(std::sqrt(s.surf_ref_depth / d)) : 1.0f,
+            std::max(s.breaker_index * std::max(depth, 0.0f), 1e-4f)};
+}
+// `h0`: the beach's offshore height (without its along-shore `patch`), which decides where and
+// when the wave breaks; `patch` scales only the height it then has. Were the patch to move the
+// break, a crest would curl first where the surf is largest (further out, so sooner) and the curl
+// would run off along the shore both ways from there, tens of metres a second.
+TW_FORCEINLINE SurfWave surf_wave(float h0, float size, const SurfShoal& sh, float patch) {
+    const float hs = h0 * size * sh.gain;
+    const float beta = hs / sh.max_hb;
     const float b2 = beta * beta;
     SurfWave w;
-    w.height = hs / std::sqrt(std::sqrt(1.0f + b2 * b2)); // smooth min(hs, hb)
+    w.height = patch * hs / std::sqrt(std::sqrt(1.0f + b2 * b2)); // smooth min(hs, hb)
     w.beta = beta;
     w.crest = 0.5f + 0.47f * smoothstep(0.5f, 1.05f, beta);
     return w;
+}
+TW_FORCEINLINE SurfWave surf_wave(const SeaModel& s, float h0, float depth, float size, float patch) {
+    return surf_wave(h0, size, surf_shoal(s, depth), patch);
 }
 
 // Along-shore variation of the surf's height, 0.65..1.35.
@@ -249,13 +267,15 @@ TW_FORCEINLINE SeaSurface evaluate(const SeaModel& s, float x, float z, float t,
     if (on_field && s.surf_height > 0.0f) {
         const float T = s.surf_period;
         const float m = surf_patch(s, x, z);
-        const float h0 = s.surf_height * m * f.edge;
+        const float hb0 = s.surf_height * f.edge; // breaks the waves (see surf_wave)
+        const float h0 = hb0 * m;
         const float cyc = f.phase * kInvTwoPi - t / T;
         const float nf = std::floor(cyc);
         const i32 n = i32(nf);
         const float tau = cyc - nf;
-        const SurfWave w = surf_wave(s, h0, depth, wave_size(s, n));
-        const SurfWave mean = surf_wave(s, h0, depth, 1.0f);
+        const SurfShoal sh = surf_shoal(s, depth);
+        const SurfWave w = surf_wave(hb0, wave_size(s, n), sh, m);
+        const SurfWave mean = surf_wave(hb0, 1.0f, sh, m);
 
         // Profile: raised-cosine halves, the back over [0, crest), the front over [crest, 1),
         // squared (sharper crests, flatter troughs); the mean wave's mean height is taken off,
@@ -279,8 +299,8 @@ TW_FORCEINLINE SeaSurface evaluate(const SeaModel& s, float x, float z, float t,
         gx += slope * f.kx;
         gz += slope * f.kz;
         if (s.swell2_height > 0.0f && depth > 0.0f) {
-            const float a2 =
-                0.5f * shoaled(s, s.swell2_height * m * f.edge, depth) * smoothstep(0.03f, 0.4f, depth);
+            const float hs2 = s.swell2_height * m * f.edge * sh.gain;
+            const float a2 = 0.5f * hs2 * smoothstep(0.03f, 0.4f, depth);
             float s2, c2;
             fast_sincos(s.swell2_ratio * (f.phase - kTwoPi * t / T) + 1.3f, s2, c2);
             h += a2 * s2;
@@ -298,7 +318,7 @@ TW_FORCEINLINE SeaSurface evaluate(const SeaModel& s, float x, float z, float t,
             last = n;
         } else {
             last = n + 1;
-            lw = surf_wave(s, h0, depth, wave_size(s, last));
+            lw = surf_wave(hb0, wave_size(s, last), sh, m);
             age = 1.0f + lw.crest - tau;
         }
 
@@ -566,18 +586,17 @@ void sea_breaker_lips(const SeaModel& s, float t, std::span<const SeaRay> rays, 
                 continue;
             }
             const float depth = s.level - f.ground;
-            const float h0 = s.surf_height * surf_patch(s, x, z) * f.edge;
+            const float h0 = s.surf_height * f.edge;
             const float cyc = f.phase * kInvTwoPi - t / T;
             const float n = std::floor(cyc);
-            const float crest = surf_wave(s, h0, depth, wave_size(s, i32(n))).crest;
+            const float crest = surf_wave(s, h0, depth, wave_size(s, i32(n)), 1.0f).crest;
             const float fc = cyc - crest; // crosses an integer where a crest is
             if (prev_ok && std::floor(fc) != std::floor(prev_f) && depth > 0.02f) {
                 const float k = std::floor(fc);
                 const float l = (k - prev_f) / (fc - prev_f);
                 const float cx = prev_x + (x - prev_x) * l, cz = prev_z + (z - prev_z) * l;
                 const float cd = prev_d + (depth - prev_d) * l;
-                const float ch0 = s.surf_height * surf_patch(s, cx, cz) * f.edge;
-                const SurfWave w = surf_wave(s, ch0, cd, wave_size(s, i32(k)));
+                const SurfWave w = surf_wave(s, h0, cd, wave_size(s, i32(k)), surf_patch(s, cx, cz));
                 const float grow = smoothstep(0.9f, 1.15f, w.beta);
                 const float collapse = smoothstep(1.3f, 2.1f, w.beta);
                 const float weight = grow * (1.0f - collapse);
@@ -716,13 +735,16 @@ float raw_caustic(const SeaModel& s, float x, float z, float depth, Vec3 key_dir
     // ripples count: the chop's curvature (a k^2) is two orders of magnitude below theirs.
     constexpr u32 N = kMaxSeaRipples;
     const SeaWaveLanes<N>& w = s.ripple_lanes;
-    float l0[N], l1[N], l2[N];
+    float l0[N], l1[N], l2[N], ak[N];
+    // The footprint-filtered amplitude of each lane, shared by the height and curvature sums.
+    for (u32 i = 0; i < N; ++i)
+        ak[i] = w.amp[i] * rscale * wave_keep(w.k[i], footprint) * w.k[i];
     float warp = ripple_warp(qx, qz);
     for (u32 i = 0; i < N; ++i) {
         float sn, cs;
         fast_sincos(w.k[i] * (w.dx[i] * qx + w.dz[i] * qz) - w.omega[i] * t + w.phase[i] + w.warp[i] * warp,
                     sn, cs);
-        const float sl = w.amp[i] * rscale * wave_keep(w.k[i], footprint) * w.k[i] * cs;
+        const float sl = ak[i] * cs;
         l0[i] = sl * w.dx[i];
         l1[i] = sl * w.dz[i];
     }
@@ -733,7 +755,7 @@ float raw_caustic(const SeaModel& s, float x, float z, float depth, Vec3 key_dir
         float sn, cs;
         fast_sincos(w.k[i] * (w.dx[i] * qx + w.dz[i] * qz) - w.omega[i] * t + w.phase[i] + w.warp[i] * warp,
                     sn, cs);
-        const float c = -w.amp[i] * rscale * wave_keep(w.k[i], footprint) * w.k[i] * w.k[i] * sn;
+        const float c = -ak[i] * w.k[i] * sn;
         l0[i] = c * w.dx[i] * w.dx[i];
         l1[i] = c * w.dz[i] * w.dz[i];
         l2[i] = c * w.dx[i] * w.dz[i];

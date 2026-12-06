@@ -1275,10 +1275,15 @@ TW_NOINLINE SeaShaded shade_sea(const MaterialDesc& m, const ShadeFrame& f, cons
     if (w.foam > 0.003f) {
         // Whitewater: a lace of bubbles whose holes close as the cover grows; far off, only the cover.
         // Thin foam is a veil of bubbles that light passes through; only dense foam is opaque.
-        const float lace = sea_foam_lace(w.fx, w.fz);
         const float cover = std::min(w.foam, 1.0f);
-        const float sharp = smoothstep(1.0f - cover, 1.0f - cover + 0.4f, lace) * (0.3f + 0.7f * cover);
-        const float alpha = sharp + (cover * 0.7f - sharp) * smoothstep(0.02f, 0.12f, fp);
+        // A pixel wider than the lace's finest cells filters the pattern out: the fade to the plain
+        // cover is complete, so the (expensive) cellular noise would only be blended away.
+        float alpha = cover * 0.7f;
+        if (fp < 0.12f) {
+            const float lace = sea_foam_lace(w.fx, w.fz);
+            const float sharp = smoothstep(1.0f - cover, 1.0f - cover + 0.4f, lace) * (0.3f + 0.7f * cover);
+            alpha = sharp + (cover * 0.7f - sharp) * smoothstep(0.02f, 0.12f, fp);
+        }
         const float lit = 0.55f + 0.45f * max0(ndl);
         const Vec3 foam = sea.foam_albedo * (s.ambient * 1.3f + s.key * lit + s.fill);
         c = lerp(c, foam, alpha);
