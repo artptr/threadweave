@@ -18,7 +18,10 @@ constexpr float kProfileMean = 0.375f;
 // Seconds for the film of water left by a swash to drain from the sand by 1/e.
 constexpr float kDrain = 2.2f;
 
-float raw_caustic(const SeaModel& s, float x, float z, float depth, Vec3 key_dir, float t, float footprint);
+float raw_caustic(const SeaModel& s, float x, float z, float depth, Vec3 key_dir, float t, float footprint,
+                  float focus = 1.0f);
+// How much more broken water (turbulence 1) focuses the sun than calm ripples (see sea_caustics).
+constexpr float kRoughFocus = 3.0f;
 
 TW_FORCEINLINE Vec3 vexp(Vec3 a) {
     return {std::exp(a.x), std::exp(a.y), std::exp(a.z)};
@@ -716,8 +719,10 @@ float sea_foam_lace(float x, float z) {
 }
 
 namespace {
-// Raw caustic intensity, 1 / |det(I + kappa H)| softened (see sea_caustics).
-float raw_caustic(const SeaModel& s, float x, float z, float depth, Vec3 key_dir, float t, float footprint) {
+// Raw caustic intensity, 1 / |det(I + kappa H)| softened (see sea_caustics). `focus` multiplies the
+// ripples' focusing (kappa), as if they were that much steeper.
+float raw_caustic(const SeaModel& s, float x, float z, float depth, Vec3 key_dir, float t, float footprint,
+                  float focus) {
     const float inv_ior = 1.0f / s.ior;
     const float ky = std::max(key_dir.y, 0.05f);
     const float cos_l = std::sqrt(1.0f - (1.0f - ky * ky) * inv_ior * inv_ior);
@@ -725,7 +730,7 @@ float raw_caustic(const SeaModel& s, float x, float z, float depth, Vec3 key_dir
     // a slope g bends it by (1 - 1/ior) g per unit of depth (small slopes).
     const float travel = depth * inv_ior / cos_l;
     float qx = x + key_dir.x * travel, qz = z + key_dir.z * travel;
-    const float kappa = (1.0f - inv_ior) * depth;
+    const float kappa = (1.0f - inv_ior) * depth * focus;
     const float inv_gust = 1.0f / s.gust_size;
     const float g = noise2((qx - s.wind_x * t) * inv_gust, (qz - s.wind_z * t) * inv_gust, 91);
     const float rscale = (1.0f + s.gusts * (2.0f * g - 1.0f)) * 0.8f;
@@ -768,21 +773,28 @@ float raw_caustic(const SeaModel& s, float x, float z, float depth, Vec3 key_dir
 }
 } // namespace
 
-float sea_caustics(const SeaModel& s, float x, float z, float depth, Vec3 key_dir, float t, float footprint) {
+float sea_caustics(const SeaModel& s, float x, float z, float depth, Vec3 key_dir, float t, float footprint,
+                   float rough) {
     if (s.caustics <= 0.0f || depth <= 0.0f) return 1.0f;
     // Deep water blurs caustics out (the sun's disc, scattering); so does a coarse footprint.
     const float strength = s.caustics * (1.0f - smoothstep(4.0f, 11.0f, depth)) *
                            (1.0f - smoothstep(0.03f, 0.15f, footprint / s.caustic_scale)) *
                            smoothstep(0.0f, 0.04f, depth);
     if (strength <= 0.0f) return 1.0f;
+    // Broken water's churned surface is far steeper than the ripples on calm water: it focuses the
+    // sun within the swash's few centimetres, where the ripples alone (their net scaled up by
+    // caustic_scale, which weakens their focus as much) leave the sand evenly lit. It flares under
+    // the bore and fades as the swash calms and thins.
+    const float focus = 1.0f + kRoughFocus * clamp01(rough);
     // A surface scaled up by S casts at depth S d the caustics of the original at depth d, scaled.
     const float inv_scale = 1.0f / s.caustic_scale;
     const float d = depth * inv_scale;
-    const float fi = std::min(d * (1.0f / SeaModel::kCausticStep), float(SeaModel::kCausticDepths - 1));
+    // The mean depends on depth times focus (kappa); look it up there.
+    const float fi = std::min(d * focus * (1.0f / SeaModel::kCausticStep), float(SeaModel::kCausticDepths - 1));
     const u32 i = std::min(u32(fi), SeaModel::kCausticDepths - 2);
     const float mean = s.caustic_mean[i] + (s.caustic_mean[i + 1] - s.caustic_mean[i]) * (fi - float(i));
     const float intensity =
-        raw_caustic(s, x * inv_scale, z * inv_scale, d, key_dir, t, footprint * inv_scale);
+        raw_caustic(s, x * inv_scale, z * inv_scale, d, key_dir, t, footprint * inv_scale, focus);
     return std::max(1.0f + strength * (intensity / mean - 1.0f), 0.0f); // strength > 1 deepens the shade
 }
 
@@ -858,7 +870,8 @@ Underwater sea_underwater(const SeaModel& s, Vec3 pos, Vec3 v, Vec3 key_dir, Vec
     const Vec3 scat = s.scattering + s.sediment_albedo * sed;
     const Vec3 ext = s.absorption + s.scattering + Vec3{sed, sed, sed};
     const float cos_l = rr.cos_l, fresnel_l = rr.fresnel_l;
-    const float caustic = sea_caustics(s, pos.x + u.ox, pos.z + u.oz, depth, key_dir, t, footprint);
+    const float caustic =
+        sea_caustics(s, pos.x + u.ox, pos.z + u.oz, depth, key_dir, t, footprint, exit.turbulence);
     // Transmittance down to the point (sunlight, diffuse daylight) and up along the view.
     const Vec3 down_l = vexp(ext * (-depth / cos_l));
     const Vec3 down_d = vexp(ext * (-depth / kDiffuseCos));

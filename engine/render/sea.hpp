@@ -224,7 +224,9 @@ Underwater sea_underwater(const SeaModel& s, Vec3 pos, Vec3 v, Vec3 key_dir, Vec
 Vec3 sea_deep_colour(const SeaModel& s, Vec3 v, Vec3 key_dir, Vec3 key_color, Vec3 sky);
 
 // Caustics: the factor by which the waves' focusing scales sunlight on a seabed point at (x, z),
-// `depth` under the surface (mean 1). Sunlight travels towards -key_dir.
-float sea_caustics(const SeaModel& s, float x, float z, float depth, Vec3 key_dir, float t, float footprint);
+// `depth` under the surface (mean 1). Sunlight travels towards -key_dir. `rough`: the surface's
+// turbulence, 0..1 (SeaSurface::turbulence): broken water focuses the sun in shallower water.
+float sea_caustics(const SeaModel& s, float x, float z, float depth, Vec3 key_dir, float t, float footprint,
+                   float rough = 0.0f);
 
 } // namespace tw

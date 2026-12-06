@@ -527,7 +527,10 @@ S. **Shadow pass** (`Pipeline::fit_shadow_cascades`, `layout_shadow_maps`, `shad
      and the factor is normalized by it: light is moved around, not added (tested). It fades out
      with depth and footprint. `caustic_scale` S casts the net of the ripples scaled up by S (a
      surface scaled by S casts at depth S d the caustics of the original at d, scaled): a coarser
-     net than the ripples' own.
+     net than the ripples' own. Broken water (the surface's `turbulence`) focuses up to
+     1 + `kRoughFocus` times as strongly, so a net flares under the bore within the swash's
+     10–20 cm, where calm ripples barely focus, and fades as the swash calms and thins; a film
+     under 4 cm stays evenly lit.
    - **Coast ground** (`kCoast`): dry sand with grain, specks and trodden relief; wet sand darker
      and, while a film drains, mirroring the sky; sand ripple marks and a meandering seagrass bank
      under water; scrub and rock on the hills.

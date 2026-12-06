@@ -241,6 +241,33 @@ TW_TEST(sea_caustics_keep_the_light) {
     }
 }
 
+TW_TEST(sea_caustics_flare_under_broken_water) {
+    // A 10 cm swash: calm, its ripples barely focus the sun; churned by a bore, the light gathers
+    // into a net, still without adding or losing any of it.
+    SeaModel s;
+    make_beach(s);
+    const Vec3 key = normalize(Vec3{-0.4f, 0.85f, 0.3f});
+    auto spread = [&](float rough, double& mean) {
+        double sum = 0.0, sq = 0.0;
+        constexpr int kN = 120;
+        for (int j = 0; j < kN; ++j)
+            for (int i = 0; i < kN; ++i) {
+                const float c = sea_caustics(s, 3.0f + float(i) * 0.02f, 20.0f + float(j) * 0.02f, 0.1f, key,
+                                             1.7f, 0.0f, rough);
+                sum += double(c);
+                sq += double(c) * double(c);
+            }
+        mean = sum / double(kN * kN);
+        return std::sqrt(std::max(sq / double(kN * kN) - mean * mean, 0.0));
+    };
+    double calm_mean = 0.0, rough_mean = 0.0;
+    const double calm = spread(0.0f, calm_mean), rough = spread(1.0f, rough_mean);
+    TW_EXPECT(rough > 2.5 * calm);
+    TW_EXPECT(rough_mean > 0.85 && rough_mean < 1.15);
+    // A film too thin for any focusing stays evenly lit, churned or not.
+    TW_EXPECT(sea_caustics(s, 3.0f, 20.0f, 0.0f, key, 1.7f, 0.0f, 1.0f) == 1.0f);
+}
+
 TW_TEST(sea_deep_water_is_blue) {
     SeaModel s;
     const Vec3 c = sea_deep_colour(s, normalize(Vec3{0.0f, 0.4f, 1.0f}), normalize(Vec3{0.3f, 0.8f, 0.2f}),
