@@ -166,7 +166,6 @@ float sea_ground(const SeaModel& s, float x, float z, float fallback);
 
 struct SeaSurface {
     float height = 0.0f;
-    float wave_height = 0.0f;   // the chop and ripples' share of `height` (see sea_underwater)
     float gx = 0.0f, gz = 0.0f; // slope (dh/dx, dh/dz), filtered
     float variance = 0.0f;      // slope variance (per axis) of the ripples filtered away
     float foam = 0.0f;          // whitewater coverage before its lace pattern, 0..1
@@ -217,12 +216,8 @@ struct Underwater {
     float ox = 0.0f, oz = 0.0f;     // the surface refracts the view: patterns on the point show from here
     float wet = 0.0f, shine = 0.0f; // beach (depth <= 0): see SeaSurface
 };
-// `surface`: the surface evaluation of the water fragment drawn over this pixel (see shade_sea),
-// if the caller has it. The surface above a seabed point is within a pixel of that fragment's, so
-// reusing it skips one full evaluation of the surf. Must be a water surface, not a breaker lip;
-// null evaluates the surface here (pixels without a water fragment over them).
 Underwater sea_underwater(const SeaModel& s, Vec3 pos, Vec3 v, Vec3 key_dir, Vec3 key_color, Vec3 sky,
-                          float t, float footprint, const SeaSurface* surface = nullptr);
+                          float t, float footprint);
 
 // Light an endless water column scatters up towards the eye (v), under sunlight key_color from
 // key_dir and diffuse daylight `sky`: the colour of deep water, below the surface's fresnel.

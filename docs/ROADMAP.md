@@ -71,8 +71,8 @@ presenters, tests (fill rule, clipping, determinism), benchmark, CI.
       silhouettes are drawn along straight rays), reflections of the headland (SSR on the colour
       planes), spray thrown off the lips where they land (today they whiten and vanish), foam
       that accumulates over frames instead of being a function of the wave's age, hill shadows;
-      cost: the seabed under a water pixel now reuses the fragment's surface above it (the
-      refracted exit is still evaluated locally, ~2x a sand pixel)
+      cost: share the surface evaluation of a water fragment with the seabed under it (each water
+      pixel evaluates the surface twice, ~2.5x a sand pixel)
 - [ ] `tree` cost: rasterizing ~70k tiny leaf blades dominates (most cover a few pixels); a
       per-limb leaf LOD (fewer, larger blades with distance) and per-group culling would help.
       The grass adds ~40% (shading: thin blades make most meadow pixels MSAA edge pixels, ~1.78

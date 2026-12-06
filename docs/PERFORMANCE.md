@@ -1364,41 +1364,28 @@ Also tried and dropped (measured neutral or worse, reverted): a height-only firs
 `sea_underwater` (above-water points then paid for two evaluations), skipping foam in the surface
 evaluation used only for the seabed (within noise), and a brief spin before the job system sleeps
 (within noise on this machine). Next candidates, in order of expected gain: sharing the sea surface
-evaluation between a water fragment and the seabed under it (`coast`), SoA shading/PCF packets,
-and the SSAO blur/upsample vectorization.
+evaluation between a water fragment and the seabed under it (`coast`; tried below, no gain once
+correct), SoA shading/PCF packets, and the SSAO blur/upsample vectorization.
 
-### 2026-12-06 — `coast`: share the surface above the seabed with the water fragment
+### 2026-12-06 — `coast`: sharing the water fragment's surface with the seabed, tried and reverted
 
-`sea_underwater` evaluated the sea surface twice for every seabed point seen through water: once
-at the point itself (no chop or ripples, to find where the refracted view leaves the water) and
-once at that exit point (waves included, for depth, slope and turbulence); the water fragment
-drawn over the same pixel had already evaluated it a third time. The surface above a seabed point
-is the same column a pixel away, so `resolve_transparent_pixel` now shades the transparent
-fragments first, keeps the nearest water surface's evaluation (`shade_sea` writes it out), and
-passes it to `sea_underwater` as a hint for the "above" surface only. The hint carries the
-fragment's chop and ripples, which the surface above the seabed leaves out (`SeaSurface::
-wave_height` records their share), so that height is taken off before use; the exit evaluation
-and the caustics stay local and exact. Surf and swash still come from the hint's column, which
-is the residual difference.
+Committed as b89b6e1, then reverted. `sea_underwater` took the surface the water fragment over the
+pixel had evaluated as the surface above the seabed point. But that fragment is where the view
+*enters* the water, depth / tan(elevation) from the point (metres at the flight's grazing views),
+not a pixel away. Where the view enters through a breaker's face it was near the crest's height,
+so the depth was far too large: a dark strip along the foot of every breaking wave, visible at
+1:1. The chop share it took off was also wrong in the swash, which drops the chop. Measured on one
+frame (t = 12 s); across the flight the difference reached mean 2.05/255 (t = 100 s, 960×540).
 
-`tw_bench --scene coast --threads 1,8,10 --frames 30 --warmup 10`, mean of three alternating runs:
+Made correct by keeping the shared surface only where the exit point's surface agrees with it
+(else evaluating locally), the gain is gone. Against the parent commit,
+`tw_bench --scene coast --frames 30 --warmup 10`, alternating runs:
 
-| threads | frame ms        | shading ms (summed) | speedup |
-|--------:|----------------:|--------------------:|--------:|
-| 1       | 559.3 → 529.2   | 490.9 → 459.3       | 1.058×  |
-| 8       |  73.86 → 70.06  | 507.5 → 475.4       | 1.054×  |
-| 10      |  72.84 → 68.83  | 605.3 → 568.1       | 1.058×  |
+| agreement tolerance | mean diff /255, t = 12/40/100/160 s | 1 thread, ms  | 8 threads, ms |
+|--------------------:|-------------------------------------|--------------:|--------------:|
+| 2 cm                | 0.22 / 0.04 / 0.25 / 0.11           | 556 → 577     | 75.3 → 77.7   |
+| 5 cm                | 0.27 / 0.11 / 0.69 / 0.23           | 558 → 562     | 78.9 → 75.4   |
+| 15 cm               | 0.39 / 0.33 / 1.00 / 0.56           | 554.4 → 544.8 | 73.6 → 73.0   |
 
-Quality (t = 12 s, 1280×720, MSAA 4×), per channel against HEAD: mean absolute difference 1.21 of
-255, 2.99% of channels over 8 levels, 0.91% over 32, max 187. The differences are a fine
-caustic/refraction stipple where the seabed is seen through several metres of water (the hint's
-column shifts the exit point) and a thin shift of the swash edge; both are invisible at 1:1 and at
-2× (cropped the waterline). The wave-height correction alone is what keeps a deep-water pixel
-exact: without it the mean rises to 1.42 and 3.54% of channels pass 8 levels.
-
-Also tried and dropped: sharing the exit evaluation too (20% faster at 1 thread, but the caustics
-decorrelate: mean 7.02, 21.8% over 8 levels, 6.03% over 32 — visibly stippled), and gating the
-share on still-water depth to keep the surf zone exact (depth > 0.75: mean 0.61 but 0.7% frame
-gain; depth > 1.0: no gain, the win is in the magnified shallow shelf). `ctest` passes; the coast
-frame hash is identical at 1/3/8/10 threads and `sanctuary`/`jungle` render bit-identically
-(the reorder only feeds the hint to transparent pixels).
+Too many shallow-water pixels fail the check and pay for a third evaluation. A 1–2% gain at best,
+within run-to-run noise, does not pay for coupling the water's and the seabed's shading.

@@ -262,7 +262,6 @@ TW_FORCEINLINE SeaSurface evaluate(const SeaModel& s, float x, float z, float t,
     }
     o.fx = x;
     o.fz = z;
-    o.wave_height = h;
     float churn = 0.0f; // metres the foam here has been carried round by eddies (see swirl)
 
     if (on_field && s.surf_height > 0.0f) {
@@ -820,23 +819,12 @@ Vec3 sea_deep_colour(const SeaModel& s, Vec3 v, Vec3 key_dir, Vec3 key_color, Ve
 }
 
 Underwater sea_underwater(const SeaModel& s, Vec3 pos, Vec3 v, Vec3 key_dir, Vec3 key_color, Vec3 sky,
-                          float t, float footprint, const SeaSurface* surface) {
+                          float t, float footprint) {
     Underwater u;
     if (!(pos.y < s.level + s.max_rise)) return u;
     // The surface above, without its chop (a few centimetres): enough to find where the view
     // leaves the water, and the swash over the beach (chop dies out in the shallows anyway).
-    // A water fragment drawn over this pixel already found that surface, at the point the straight
-    // view ray meets it: the same column, one pixel away, and above the point only where the
-    // fragment is in front of it (at the waterline the local surface decides). The fragment's
-    // evaluation carries its chop and ripples; take them off: what is left is the swell's mean.
-    SeaSurface hint;
-    if (surface != nullptr) {
-        hint = *surface;
-        hint.height -= hint.wave_height;
-    }
-    const bool shared = surface != nullptr && hint.height > pos.y;
-    const SeaSurface above =
-        shared ? hint : evaluate<true>(s, pos.x, pos.z, t, footprint, false, pos.y, false, false);
+    const SeaSurface above = evaluate<true>(s, pos.x, pos.z, t, footprint, false, pos.y, false, false);
     const float d0 = above.height - pos.y;
     if (d0 <= 0.0f) {
         u.depth = d0;
