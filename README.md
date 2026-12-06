@@ -11,15 +11,15 @@ Demo scenes (`--scene NAME`):
   floats over the altar, six translucent glowing orbs circle it as coloured point lights, and around
   it are procedural terrain, animated water reflecting the sky, a forest of ~500 trees,
   semi-transparent crystal clusters and height fog, with dynamic cascaded sun shadows, and each orb casts shadows from its own light, plus
-  screen-space ambient occlusion and 4x MSAA. About 244k triangles, ~41 fps at 1280×720 on a
-  10-core Apple Silicon laptop (~52 fps with `--msaa 1`).
+  screen-space ambient occlusion and 4x MSAA. About 244k triangles, ~46 fps at 1280×720 on a
+  10-core Apple Silicon laptop (~60 fps with `--msaa 1`).
 - `jungle`: a lost Maya-style city swallowed by rainforest on a humid morning. A nine-tier pyramid
   with a red temple and roof comb rises over the canopy above an overgrown plaza with stelae,
   flanked by smaller temples, a half-collapsed palace and a ball court; a turquoise river gorge, a
   cenote, broadleaf, flowering, emergent and palm trees, vines, and limestone karst towers in the
   haze, under drifting clouds, with scarlet macaws circling the temple. Masonry, moss, soil and
-  leaves are shaded procedurally (no textures). About 0.9M triangles, ~22 fps at 1280×720 on the
-  same laptop (~31 fps with `--msaa 1`).
+  leaves are shaded procedurally (no textures). About 0.9M triangles, ~31 fps at 1280×720 on the
+  same laptop (~46 fps with `--msaa 1`).
 - `castle`: a medieval castle on a moonlit night. A great hall with bump-mapped ashlar walls,
   flagstones and a timber roof, a hearth, wall torches, suits of polished plate armour, weapon
   trophies, banners and long tables; moonlight falls through its tall stained-glass windows
@@ -28,7 +28,7 @@ Demo scenes (`--scene NAME`):
   wooded hills and a starry sky with the moon. Three guards patrol carrying torches whose light
   casts moving shadows, and the camera flies a 96-second loop from the hall out over the courtyard
   and back. 16 shadow-casting point lights with glowing halos in the smoky air. About 235k
-  triangles, ~25 fps at 1280×720 on the same laptop (~29 fps with `--msaa 1`).
+  triangles, ~24 fps at 1280×720 on the same laptop (~25 fps with `--msaa 1`).
 - `tree`: a lone old oak on a meadow knoll in late-afternoon sun, grown procedurally at startup.
   Its branches come from space colonization (shoots grow towards attraction points that fill the
   crown, so limbs fork, compete for room and thin out inside the crown), with pipe-model radii
@@ -37,10 +37,26 @@ Demo scenes (`--scene NAME`):
   the large limbs sway in a gusting breeze. Bump-mapped bark with moss and lichen; the knoll is a
   meadow of tufted grass with nodding seed heads that ripples as the gusts roll across it, glows
   when backlit and turns short and dry in the shade under the crown, over ground with wildflowers;
-  smaller trees from the same generator on the hills. About 1.26M triangles, ~15 fps at 1280×720
-  on the same laptop.
+  smaller trees from the same generator on the hills. About 1.26M triangles, ~22 fps at 1280×720
+  on the same laptop (~34 fps with `--msaa 1`).
+- `forest`: a walk along a narrow trail winding over hilly ground through a dense fir wood of
+  ~5000 trees, in a light haze, with ferns, grass on the trail's banks, mossy boulders and
+  fallen logs. A handful of fir kinds is grown procedurally and instanced, and the engine bakes
+  their levels of detail itself at startup: every needle up close, alpha-tested cutout cards of
+  whole side shoots in the middle distance, and beyond that each tree as one camera-facing
+  impostor picked from 16 baked views. Trees are culled per tree every frame, and sun shadows of
+  the static wood are cached. About 2.9M triangles submitted, ~16 fps at 1280×720 on the same
+  laptop (~24 fps with `--msaa 1`).
+- `coast`: a Mediterranean beach at midday, flown along: the camera travels ~280 m along the
+  shore and back over 4 minutes, a few metres above the sand and the shallows. Clear water over
+  pale sand turns from cyan to turquoise and, past a bank of seagrass, to deep blue; a wooded
+  headland with a lighthouse closes the bay. The sea is analytic and animated: wind chop and
+  ripples, waves that steepen and curl over as they break, the swash running up the sand and
+  draining, foam lace, wet sand, caustics on the seabed, refraction, and the absorption and
+  scattering of the water column. About 0.6M triangles, ~13 fps at 1280×720 on the same laptop
+  (~15 fps with `--msaa 1`).
 - `knot`: the milestone-1 scene, a 148k-triangle torus knot casting a shadow on a fogged checker
-  ground, ~76 fps (~99 fps with `--msaa 1`).
+  ground, ~86 fps (~104 fps with `--msaa 1`).
   `tw_bench` uses it by default so numbers stay comparable (see [docs/PERFORMANCE.md](docs/PERFORMANCE.md)).
 
 ## How it renders
